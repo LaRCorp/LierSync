@@ -122,6 +122,30 @@ pub struct TrustedPeer {
     pub added_at: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum AppTheme {
+    #[default]
+    Dark,
+    Light,
+    System,
+}
+
+impl AppTheme {
+    pub const ALL: [AppTheme; 3] = [AppTheme::Dark, AppTheme::Light, AppTheme::System];
+
+    pub fn label(self, lang: AppLanguage) -> &'static str {
+        match (self, lang) {
+            (AppTheme::Dark, AppLanguage::Ru) => "Тёмная (LierTags)",
+            (AppTheme::Light, AppLanguage::Ru) => "Светлая",
+            (AppTheme::System, AppLanguage::Ru) => "Системная",
+            (AppTheme::Dark, AppLanguage::En) => "Dark (LierTags)",
+            (AppTheme::Light, AppLanguage::En) => "Light",
+            (AppTheme::System, AppLanguage::En) => "System",
+        }
+    }
+}
+
 fn default_true() -> bool {
     true
 }
@@ -142,6 +166,8 @@ pub struct AppConfig {
     pub transfer_history: Vec<TransferRecord>,
     #[serde(default)]
     pub language: AppLanguage,
+    #[serde(default)]
+    pub theme: AppTheme,
     #[serde(default = "default_true")]
     pub encrypt_transport: bool,
     #[serde(default)]
@@ -150,6 +176,14 @@ pub struct AppConfig {
     pub pairing_pin: String,
     #[serde(default)]
     pub trusted_peers: Vec<TrustedPeer>,
+    #[serde(default = "default_true")]
+    pub minimize_to_tray_on_close: bool,
+    #[serde(default)]
+    pub confirm_incoming_files: bool,
+    #[serde(default = "default_true")]
+    pub notify_on_receive: bool,
+    #[serde(default)]
+    pub autostart: bool,
 }
 
 impl Default for AppConfig {
@@ -162,10 +196,15 @@ impl Default for AppConfig {
             shared_folders: Vec::new(),
             transfer_history: Vec::new(),
             language: AppLanguage::Ru,
+            theme: AppTheme::Dark,
             encrypt_transport: true,
             whitelist_only: false,
             pairing_pin: String::new(),
             trusted_peers: Vec::new(),
+            minimize_to_tray_on_close: true,
+            confirm_incoming_files: false,
+            notify_on_receive: true,
+            autostart: false,
         }
     }
 }
@@ -197,5 +236,25 @@ impl AppConfig {
         let json = serde_json::to_string_pretty(self)?;
         fs::write(path, json)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_v12_config_deserializes_with_v13_defaults() {
+        let legacy_json =
+            r#"{"manual_addr":"192.168.1.10:47789","auto_clipboard":true,"language":"en"}"#;
+        let cfg: AppConfig = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(cfg.manual_addr, "192.168.1.10:47789");
+        assert!(cfg.auto_clipboard);
+        assert_eq!(cfg.language, AppLanguage::En);
+        assert_eq!(cfg.theme, AppTheme::Dark);
+        assert!(cfg.minimize_to_tray_on_close);
+        assert!(!cfg.confirm_incoming_files);
+        assert!(cfg.notify_on_receive);
+        assert!(!cfg.autostart);
     }
 }

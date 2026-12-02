@@ -1,12 +1,12 @@
 <div align="center">
   <img src="crates/lier-sync-gui/assets/logo_128.png" width="96" height="96" alt="LierSync Logo" />
-  <h1>⚡🔄 LierSync v1.2 — Быстрая P2P-синхронизация файлов и буфера</h1>
+  <h1>⚡🔄 LierSync v1.3 — Быстрая P2P-синхронизация файлов и буфера</h1>
   <p><strong>Нативный кроссплатформенный клиент для ПК (Windows / Linux), CLI и Android для передачи файлов, синхронизации папок и общего буфера обмена на Rust</strong></p>
 
   <p>
     <a href="README.md"><img src="https://img.shields.io/badge/Язык-Русский-8B0000?style=flat-square" alt="Русский" /></a>
     <a href="README_EN.md"><img src="https://img.shields.io/badge/Language-English-39C5BB?style=flat-square" alt="English" /></a>
-    <a href="https://github.com/LaRCorp/LierSync/releases"><img src="https://img.shields.io/badge/release-v1.2-39C5BB?style=flat-square" alt="Release v1.2" /></a>
+    <a href="https://github.com/LaRCorp/LierSync/releases"><img src="https://img.shields.io/badge/release-v1.3-39C5BB?style=flat-square" alt="Release v1.3" /></a>
     <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20%7C%20Android-8B0000?style=flat-square" alt="Windows | Linux | Android" />
     <img src="https://img.shields.io/badge/Rust-2024%20%7C%20iced%200.14%20%7C%20Jetpack%20Compose-39C5BB?style=flat-square" alt="Rust + iced + Jetpack Compose" />
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPLv3-10b981?style=flat-square" alt="GPLv3 License" /></a>
@@ -19,7 +19,16 @@
 
 ---
 
-## Новое в v1.1
+## Новое в v1.3
+
+- ⚡ **Реактивный Iced 0.14 UI:** полный отказ от 250мс поллинга (переход на `Subscription::run_with` потоки для событий ядра, UI и трея), модульная архитектура (`theme.rs`, `system.rs`, `views/*`), переключатель тем (**Тёмная / Светлая / Системная**) и сворачиваемая панель логов.
+- 🎯 **Drag & Drop оверлей, тосты и горячие клавиши:** подсветка окна при наведении файлов, всплывающие тосты с автоскрытием, системные уведомления при приёме в фоне и шорткаты (`Ctrl+1..6`, `Ctrl+V`, `Ctrl+Enter`, `Esc`).
+- ⏯️ **Управление передачей и телеметрия:** прогресс по каждому файлу + общий прогресс, скорость (`МБ/с`), расчёт `ETA`, кнопки **Пауза / Продолжить / Отмена**, опциональное **подтверждение входящих файлов**, поиск и фильтры в истории передач + кнопка **«Повторить»**.
+- 🧩 **`.liersyncignore`, конфликты и предпросмотр буфера:** фильтрация файлов при Merkle-синхронизации и наблюдении, выбор политики конфликтов (`Создавать копию` / `Оставлять локальный` / `Брать удалённый`), предпросмотр текста и PNG-картинок в буфере обмена.
+- 🪟 **Интеграция с Windows (SendTo + автозапуск):** добавление/удаление `LierSync` в меню Проводника **ПКМ → Отправить → LierSync** (с иконкой и пересылкой файлов в уже запущенное окно через локальный мост `:8768`), мгновенный автозапуск ОС напрямую через Win32 Registry API (`--minimized`).
+- 📱 **Android v1.3 (плавный скролл и экономия батареи):** оптимизация `LazyColumn` (`key`/`contentType`, изоляция рекомпозиций, отказ от тяжёлых теней, R8-минификация релизного APK до ~5 МБ), а также **Экономичный фон** (`FileObserver` `inotify`, `ConnectivityManager.NetworkCallback`, режим `power_save` в discovery ядра и кнопка отключения оптимизации батареи).
+
+## Новое в v1.1 / v1.2
 
 - 🔐 **Безопасность и шифрование:** обмен ключами **X25519** + шифрование трафика **ChaCha20-Poly1305**, сопряжение по **6-значному PIN** и постоянный **белый список доверенных устройств** (`whitelist_only`).
 - 📷 **QR-код подключения:** мгновенная генерация QR-кода (`liersync://pair?...`) на ПК и Android + встроенный сканер на `Camera2` + `ZXing` в мобильном приложении.
@@ -89,15 +98,17 @@ LierSync/
 │   │       ├── channel.rs          # Транспортные каналы и политики маршрутизации
 │   │       ├── clipboard.rs        # Буфер обмена (текст + PNG) и SHA-256 анти-эхо
 │   │       ├── config.rs           # Конфигурация AppConfig, TrustedPeer, история, папки
-│   │       ├── discovery.rs        # UDP multicast/broadcast обнаружение пиров в LAN
+│   │       ├── discovery.rs        # UDP multicast/broadcast обнаружение пиров (с power_save режимом)
+│   │       ├── ecosystem.rs        # Локальный HTTP-мост (:8768) и single-instance очередь файлов
 │   │       ├── identity.rs         # Идентификатор узла и путь Downloads\LierSync
-│   │       ├── merkle.rs           # Блочное хеширование 128 КБ и расчёт diff
+│   │       ├── ignore.rs           # Фильтрация .liersyncignore (gitignore-правила)
+│   │       ├── merkle.rs           # Блочное хеширование 128 КБ, diff и политики конфликтов
 │   │       ├── protocol.rs         # Бинарный протокол сообщений, шифрования и сопряжения
 │   │       ├── security.rs         # X25519 + ChaCha20-Poly1305, PIN-сопряжение, QR URI/PNG
-│   │       ├── transport.rs        # TCP P2P-сервер, Quick Send, буфер и Merkle-синхронизация
+│   │       ├── transport.rs        # TCP P2P-сервер, Quick Send (Pause/Cancel), подтверждение, буфер
 │   │       └── watcher.rs          # Наблюдатель изменений файлов (добавлено/изменено/удалено)
 │   ├── lier-sync-cli/              # Консольный клиент и headless-сервер
-│   ├── lier-sync-gui/              # Нативное десктоп-приложение (iced + трей + i18n RU/EN)
+│   ├── lier-sync-gui/              # Нативное десктоп-приложение (iced 0.14 + трей + Win32 Registry/SendTo)
 │   └── lier-sync-android/          # Мост JNI для Android-приложения
 ├── mobile/                         # Android-клиент (Kotlin + Jetpack Compose)
 │   ├── app/src/main/

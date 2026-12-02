@@ -1,12 +1,12 @@
 <div align="center">
   <img src="crates/lier-sync-gui/assets/logo_128.png" width="96" height="96" alt="LierSync Logo" />
-  <h1>⚡🔄 LierSync v1.2 — Fast P2P File & Clipboard Sync</h1>
+  <h1>⚡🔄 LierSync v1.3 — Fast P2P File & Clipboard Sync</h1>
   <p><strong>Native cross-platform Desktop (Windows / Linux), CLI, and Android utility for fast file transfers, folder synchronization, and shared clipboard powered by Rust</strong></p>
 
   <p>
     <a href="README.md"><img src="https://img.shields.io/badge/Язык-Русский-8B0000?style=flat-square" alt="Русский" /></a>
     <a href="README_EN.md"><img src="https://img.shields.io/badge/Language-English-39C5BB?style=flat-square" alt="English" /></a>
-    <a href="https://github.com/LaRCorp/LierSync/releases"><img src="https://img.shields.io/badge/release-v1.2-39C5BB?style=flat-square" alt="Release v1.2" /></a>
+    <a href="https://github.com/LaRCorp/LierSync/releases"><img src="https://img.shields.io/badge/release-v1.3-39C5BB?style=flat-square" alt="Release v1.3" /></a>
     <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20%7C%20Android-8B0000?style=flat-square" alt="Windows | Linux | Android" />
     <img src="https://img.shields.io/badge/Rust-2024%20%7C%20iced%200.14%20%7C%20Jetpack%20Compose-39C5BB?style=flat-square" alt="Rust + iced + Jetpack Compose" />
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPLv3-10b981?style=flat-square" alt="GPLv3 License" /></a>
@@ -19,7 +19,16 @@ Its shared P2P core is written in **Rust** (`tokio`), the desktop GUI runs on **
 
 ---
 
-## What's New in v1.1
+## What's New in v1.3
+
+- ⚡ **Reactive Iced 0.14 UI:** zero-polling `Subscription::run_with` streams for core, UI, and tray events, modular GUI structure (`theme.rs`, `system.rs`, `views/*`), **Dark / Light / System** theme switcher, and collapsible log drawer.
+- 🎯 **Drag & Drop Overlay, Toasts & Shortcuts:** live drop-zone highlight on file hover, auto-dismissing in-app toasts, OS notifications for background receives, and keyboard shortcuts (`Ctrl+1..6`, `Ctrl+V`, `Ctrl+Enter`, `Esc`).
+- ⏯️ **Transfer Control & Telemetry:** per-file and overall progress bars, live speed & ETA, **Pause / Resume / Cancel** buttons, optional **incoming file approval** modal, transfer history search/filter, and one-click retry.
+- 🧩 **`.liersyncignore`, Conflict Policy & Clipboard Preview:** gitignore-style exclusions in Merkle sync & folder watcher, conflict resolution policy (`Keep conflict copy` / `Keep local` / `Take remote`), and live text/PNG clipboard preview.
+- 🪟 **Windows Explorer SendTo & Instant Autostart:** one-click add/remove for **Right-click → Send to → LierSync** (with app icon and single-instance `--send` forwarding via `:8768`), plus non-blocking OS autostart via direct Win32 Registry API (`--minimized`).
+- 📱 **Android v1.3 (Smooth Scroll & Battery Saver):** `LazyColumn` optimization (`key`/`contentType`, recomposition isolation, zero-shadow cards, R8 release minification ~5 MB), plus **Eco background mode** (`FileObserver` `inotify`, `ConnectivityManager.NetworkCallback`, Rust `power_save` discovery cadence, and battery optimization exemption).
+
+## What's New in v1.1 / v1.2
 
 - 🔐 **Security & Encryption:** **X25519** key exchange + **ChaCha20-Poly1305** authenticated wire encryption, **6-digit PIN** pairing, and a persistent **trusted peer whitelist** (`whitelist_only`).
 - 📷 **QR Code Pairing:** Instant `liersync://pair?...` QR code generation on both PC and Android, plus an integrated `Camera2` + `ZXing` QR scanner on Android.
@@ -89,15 +98,17 @@ LierSync/
 │   │       ├── channel.rs          # Transport channels & routing policies
 │   │       ├── clipboard.rs        # Clipboard (text + PNG) & SHA-256 anti-echo guard
 │   │       ├── config.rs           # AppConfig, TrustedPeer, transfer history, folders
-│   │       ├── discovery.rs        # UDP multicast/broadcast LAN peer discovery
+│   │       ├── discovery.rs        # UDP multicast/broadcast LAN peer discovery (with power_save)
+│   │       ├── ecosystem.rs        # Local HTTP bridge (:8768) & single-instance file queue
 │   │       ├── identity.rs         # Node identity & Downloads\LierSync target path
-│   │       ├── merkle.rs           # 128 KiB block hashing & diff computation
+│   │       ├── ignore.rs           # .liersyncignore gitignore-style exclusion parser
+│   │       ├── merkle.rs           # 128 KiB block hashing, diff & conflict resolution policy
 │   │       ├── protocol.rs         # Binary wire protocol, encryption & pairing frames
 │   │       ├── security.rs         # X25519 + ChaCha20-Poly1305, PIN pairing, QR URI/PNG
-│   │       ├── transport.rs        # TCP P2P server, Quick Send, clipboard & Merkle sync
+│   │       ├── transport.rs        # TCP P2P server, Quick Send (Pause/Cancel), approval, clipboard
 │   │       └── watcher.rs          # Folder watcher with add/edit/delete change events
 │   ├── lier-sync-cli/              # Console client & headless node
-│   ├── lier-sync-gui/              # Native desktop GUI (iced + system tray + RU/EN i18n)
+│   ├── lier-sync-gui/              # Native desktop GUI (iced 0.14 + tray + Win32 Registry/SendTo)
 │   └── lier-sync-android/          # JNI bridge for the Android client
 ├── mobile/                         # Android client (Kotlin + Jetpack Compose)
 │   ├── app/src/main/

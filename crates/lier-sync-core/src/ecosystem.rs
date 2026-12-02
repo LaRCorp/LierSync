@@ -42,6 +42,10 @@ pub enum EcosystemBridgeEvent {
         count: usize,
         bytes: u64,
     },
+    QueueFiles {
+        paths: Vec<PathBuf>,
+        focus: bool,
+    },
 }
 
 #[derive(Clone)]
@@ -276,6 +280,47 @@ async fn handle_bridge_conn(
                     "targets": targets,
                     "capabilities": ["quick_send", "clipboard_text", "clipboard_image", "sync_folders"]
                 }),
+            )
+            .await?;
+        }
+        ("POST", "/api/local/queue-files") => {
+            #[derive(Deserialize)]
+            struct LocalQueueReq {
+                #[serde(default)]
+                paths: Vec<String>,
+                #[serde(default)]
+                focus: bool,
+            }
+            let req: LocalQueueReq = match serde_json::from_slice(body) {
+                Ok(v) => v,
+                Err(e) => {
+                    send_http_json(
+                        &mut stream,
+                        400,
+                        serde_json::json!({ "success": false, "error": format!("Invalid JSON: {e}") }),
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            };
+            let valid_paths: Vec<PathBuf> = req
+                .paths
+                .into_iter()
+                .map(PathBuf::from)
+                .filter(|p| p.exists())
+                .collect();
+            let count = valid_paths.len();
+            let _ = ctx
+                .events
+                .send(EcosystemBridgeEvent::QueueFiles {
+                    paths: valid_paths,
+                    focus: req.focus,
+                })
+                .await;
+            send_http_json(
+                &mut stream,
+                200,
+                serde_json::json!({ "success": true, "queued": count }),
             )
             .await?;
         }
@@ -710,4 +755,84 @@ mod tests {
         assert_eq!(json["app"], "LierSync");
         assert_eq!(json["license"], "GPL-3.0-only");
     }
+
+    #[tokio::test]
+    async fn bridge_queues_local_files_via_http() {
+        let tmp = std::env::temp_dir().join(format!("liersync_q_{}.txt", uuid::Uuid::new_v4()));
+        std::fs::write(&tmp, b"hello").unwrap();
+
+        let (tx, mut rx) = mpsc::channel(4);
+        let ctx = EcosystemBridgeContext {
+            identity: DeviceIdentity {
+                device_id: "test-node".into(),
+                device_name: "TestPC".into(),
+                os: "windows".into(),
+                fingerprint: "abcd1234".into(),
+            },
+            p2p_port: 47789,
+            targets: Arc::new(Mutex::new(Vec::new())),
+            discovery: DiscoveryService::new(),
+            clipboard_guard: ClipboardGuard::new(50),
+            events: tx,
+        };
+        let bound = start_ecosystem_bridge(0, ctx).await.unwrap();
+
+        let body = serde_json::json!({
+            "paths": [tmp.display().to_string()],
+            "focus": true
+        })
+        .to_string();
+        let req = format!(
+            "POST /api/local/queue-files HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            bound.port(),
+            body.len(),
+            body
+        );
+        let mut s = TcpStream::connect(bound).await.unwrap();
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).await.unwrap();
+        assert!(resp.contains("200 OK"));
+
+        let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(ev, EcosystemBridgeEvent::QueueFiles { paths, focus: true } if paths == vec![tmp.clone()])
+        );
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+/// Synchronously forward `--send` file/folder paths to an already-running LierSync GUI instance.
+/// Returns `true` if a running instance accepted the request.
+pub fn try_forward_paths_to_running_instance(port: u16, paths: &[PathBuf], focus: bool) -> bool {
+    use std::io::{Read, Write};
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let Ok(mut stream) = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(300))
+    else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(1000)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(1000)));
+
+    let path_strings: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
+    let body = serde_json::json!({
+        "paths": path_strings,
+        "focus": focus,
+    })
+    .to_string();
+    let req = format!(
+        "POST /api/local/queue-files HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut resp = String::new();
+    let _ = stream.read_to_string(&mut resp);
+    resp.starts_with("HTTP/1.1 200")
 }

@@ -156,6 +156,13 @@ async fn main() -> Result<()> {
                     CoreEvent::Error(err) => {
                         eprintln!("[Error] {err}");
                     }
+                    CoreEvent::IncomingTransferRequest { responder, .. } => {
+                        if let Ok(mut guard) = responder.lock() {
+                            if let Some(tx) = guard.take() {
+                                let _ = tx.send(true);
+                            }
+                        }
+                    }
                 }
             }
         }

@@ -13,6 +13,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.PowerManager
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import android.provider.Settings
@@ -23,10 +24,12 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -83,6 +86,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
@@ -91,12 +95,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import org.larevole.liersync.nativebridge.LierSyncNative
 import org.larevole.liersync.nativebridge.NodeInfo
 import org.larevole.liersync.service.BluetoothSyncManager
 import org.larevole.liersync.service.LierSyncService
 import org.larevole.liersync.service.LierSyncState
+import org.larevole.liersync.service.LogEntry
 import org.larevole.liersync.service.MobileSharedFolder
 import org.larevole.liersync.service.tr
 import java.io.File
@@ -163,11 +169,11 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
-        LierSyncState.isUiVisible = true
+        LierSyncState.setUiVisible(true)
     }
 
     override fun onStop() {
-        LierSyncState.isUiVisible = false
+        LierSyncState.setUiVisible(false)
         super.onStop()
     }
 
@@ -191,286 +197,19 @@ private fun copyToPhoneClipboard(context: Context, text: String, label: String) 
     LierSyncState.addLog("${tr(LierSyncState.language.value, "Скопировано", "Copied")}: $text")
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun LierSyncMobileApp() {
-    val context = LocalContext.current
     var selectedTab by remember { mutableIntStateOf(0) }
     var showSettings by remember { mutableStateOf(false) }
     var showAbout by remember { mutableStateOf(false) }
-    val nodeInfo by LierSyncState.nodeInfo.collectAsState()
-    val peers by LierSyncState.peers.collectAsState()
     val lang by LierSyncState.language.collectAsState()
-    val autoClip by LierSyncState.autoClipboard.collectAsState()
-    val encryptTransport by LierSyncState.encryptTransport.collectAsState()
-    val whitelistOnly by LierSyncState.whitelistOnly.collectAsState()
-    val pairingPin by LierSyncState.pairingPin.collectAsState()
-    val trustedPeers by LierSyncState.trustedPeers.collectAsState()
-    val targetAddr by LierSyncState.targetAddr.collectAsState()
-    var pairPinInput by remember { mutableStateOf("") }
-    var pairStatus by remember { mutableStateOf("") }
-    val settingsScope = rememberCoroutineScope()
-    val myAddress = formatMyAddress(nodeInfo, lang)
 
     if (showSettings) {
-        AlertDialog(
-            onDismissRequest = { showSettings = false },
-            containerColor = BgSurface,
-            title = {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(
-                        imageVector = Icons.Rounded.Settings,
-                        contentDescription = null,
-                        tint = AccentTeal,
-                        modifier = Modifier.size(22.dp)
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    Text(tr(lang, "Настройки", "Settings"), color = TextMain)
-                }
-            },
-            text = {
-                Column(
-                    modifier = Modifier.verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Text(
-                        tr(lang, "Язык интерфейса", "Interface Language"),
-                        color = TextMain,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        FilterChip(
-                            selected = lang == "ru",
-                            onClick = { LierSyncState.setLanguage("ru") },
-                            label = { Text("Русский") },
-                            colors = FilterChipDefaults.filterChipColors(
-                                selectedContainerColor = AccentTeal,
-                                selectedLabelColor = BgBase
-                            )
-                        )
-                        FilterChip(
-                            selected = lang == "en",
-                            onClick = { LierSyncState.setLanguage("en") },
-                            label = { Text("English") },
-                            colors = FilterChipDefaults.filterChipColors(
-                                selectedContainerColor = AccentTeal,
-                                selectedLabelColor = BgBase
-                            )
-                        )
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            tr(lang, "Автосинхронизация буфера", "Auto-sync clipboard"),
-                            color = TextMain,
-                            modifier = Modifier.weight(1f)
-                        )
-                        Switch(
-                            checked = autoClip,
-                            onCheckedChange = { LierSyncState.setAutoClipboard(it) },
-                            colors = SwitchDefaults.colors(checkedTrackColor = AccentTeal, checkedThumbColor = BgBase)
-                        )
-                    }
-
-                    Text(
-                        tr(lang, "Безопасность и сопряжение", "Security & Pairing"),
-                        color = TextMain,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            tr(lang, "Шифрование (X25519 + ChaCha20)", "Encryption (X25519 + ChaCha20)"),
-                            color = TextMain,
-                            style = MaterialTheme.typography.bodySmall,
-                            modifier = Modifier.weight(1f)
-                        )
-                        Switch(
-                            checked = encryptTransport,
-                            onCheckedChange = { LierSyncState.setEncryptTransport(it) },
-                            colors = SwitchDefaults.colors(checkedTrackColor = AccentTeal, checkedThumbColor = BgBase)
-                        )
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            tr(lang, "Только белый список", "Trusted whitelist only"),
-                            color = TextMain,
-                            style = MaterialTheme.typography.bodySmall,
-                            modifier = Modifier.weight(1f)
-                        )
-                        Switch(
-                            checked = whitelistOnly,
-                            onCheckedChange = { LierSyncState.setWhitelistOnly(it) },
-                            colors = SwitchDefaults.colors(checkedTrackColor = AccentTeal, checkedThumbColor = BgBase)
-                        )
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            "${tr(lang, "Мой PIN", "My PIN")}: $pairingPin",
-                            color = AccentTeal,
-                            fontWeight = FontWeight.Bold
-                        )
-                        TextButton(onClick = { LierSyncState.rotatePairingPin() }) {
-                            Text(tr(lang, "Новый PIN", "Rotate"), color = AccentTeal)
-                        }
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        OutlinedTextField(
-                            value = pairPinInput,
-                            onValueChange = { s -> pairPinInput = s.filter { it.isDigit() }.take(8) },
-                            label = { Text(tr(lang, "PIN ПК", "Peer PIN")) },
-                            singleLine = true,
-                            modifier = Modifier.weight(1f)
-                        )
-                        Button(
-                            onClick = {
-                                val pin = pairPinInput.trim()
-                                val addr = LierSyncService.activeTargetAddrs().firstOrNull() ?: targetAddr
-                                if (pin.isEmpty()) {
-                                    pairStatus = tr(lang, "Введите PIN", "Enter PIN")
-                                } else {
-                                    pairStatus = tr(lang, "Сопряжение...", "Pairing...")
-                                    settingsScope.launch(Dispatchers.IO) {
-                                        val res = LierSyncNative.pairWithPeerJson(addr, pin)
-                                        val obj = runCatching { JSONObject(res) }.getOrNull()
-                                        if (obj?.optBoolean("ok") == true) {
-                                            val item = org.larevole.liersync.nativebridge.TrustedPeerItem(
-                                                deviceId = obj.optString("device_id"),
-                                                deviceName = obj.optString("device_name"),
-                                                fingerprint = obj.optString("fingerprint"),
-                                                addedAt = obj.optString("added_at")
-                                            )
-                                            LierSyncState.addTrustedPeer(item)
-                                            pairStatus = "${tr(lang, "Сопряжено", "Paired")}: ${item.deviceName}"
-                                        } else {
-                                            pairStatus = "${tr(lang, "Ошибка", "Error")}: ${obj?.optString("error") ?: res}"
-                                        }
-                                    }
-                                }
-                            },
-                            colors = ButtonDefaults.buttonColors(containerColor = AccentTeal, contentColor = BgBase)
-                        ) {
-                            Text(tr(lang, "Сопрячь", "Pair"))
-                        }
-                    }
-                    if (pairStatus.isNotEmpty()) {
-                        Text(pairStatus, style = MaterialTheme.typography.labelSmall, color = AccentTeal)
-                    }
-                    if (trustedPeers.isNotEmpty()) {
-                        Text(
-                            tr(lang, "Доверенные устройства:", "Trusted devices:"),
-                            style = MaterialTheme.typography.labelMedium,
-                            color = TextMuted
-                        )
-                        trustedPeers.forEach { tp ->
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    "${tp.deviceName} (${tp.fingerprint})",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = TextMain,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                IconButton(onClick = { LierSyncState.removeTrustedPeer(tp.deviceId) }) {
-                                    Icon(LierIcons.Trash, contentDescription = null, tint = AccentRed, modifier = Modifier.size(16.dp))
-                                }
-                            }
-                        }
-                    }
-
-                    Text(
-                        "${tr(lang, "Папка приёма", "Downloads folder")}: Download/LierSync",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = TextMuted
-                    )
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !Environment.isExternalStorageManager()) {
-                        OutlinedButton(
-                            onClick = {
-                                val intent = Intent(
-                                    Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
-                                    Uri.parse("package:${context.packageName}")
-                                )
-                                runCatching { context.startActivity(intent) }
-                            },
-                            border = TealBorder,
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text(
-                                tr(
-                                    lang,
-                                    "Доступ ко всем папкам (опционально)",
-                                    "All-files folder access (optional)"
-                                ),
-                                color = AccentTeal,
-                                style = MaterialTheme.typography.labelMedium
-                            )
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = { showSettings = false }) {
-                    Text(tr(lang, "Закрыть", "Close"), color = AccentTeal)
-                }
-            }
-        )
+        SettingsDialog(lang = lang, onDismiss = { showSettings = false })
     }
 
     if (showAbout) {
-        AlertDialog(
-            onDismissRequest = { showAbout = false },
-            containerColor = BgSurface,
-            title = {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Image(
-                        painter = painterResource(org.larevole.liersync.R.drawable.ic_logo),
-                        contentDescription = "LierSync",
-                        modifier = Modifier
-                            .size(36.dp)
-                            .clip(RoundedCornerShape(8.dp))
-                    )
-                    Spacer(Modifier.width(10.dp))
-                    Text(tr(lang, "О программе LierSync", "About LierSync"), color = TextMain)
-                }
-            },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("${tr(lang, "Версия", "Version")}: 1.1", color = AccentTeal, fontWeight = FontWeight.SemiBold)
-                    Text("${tr(lang, "Разработчик", "Developer")}: LaRevole (LaRCorp)", color = TextMain)
-                    Text("${tr(lang, "Лицензия", "License")}: GNU GPLv3 (GPL-3.0-only)", color = TextMuted)
-                    Text("${tr(lang, "Сохранение файлов", "Saved files")}: Download/LierSync", color = TextMuted)
-                    nodeInfo?.let {
-                        Text("${tr(lang, "Узел", "Node")}: ${it.deviceName} (${it.fingerprint})", color = TextMuted)
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = { showAbout = false }) {
-                    Text(tr(lang, "Закрыть", "Close"), color = AccentTeal)
-                }
-            }
-        )
+        AboutDialog(lang = lang, onDismiss = { showAbout = false })
     }
 
     Scaffold(
@@ -481,86 +220,11 @@ fun LierSyncMobileApp() {
             .navigationBarsPadding(),
         containerColor = BgBase,
         topBar = {
-            Card(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
-                colors = CardDefaults.cardColors(containerColor = BgSurface),
-                border = CardBorder,
-                shape = CardShape
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Image(
-                                painter = painterResource(org.larevole.liersync.R.drawable.ic_logo),
-                                contentDescription = "LierSync",
-                                modifier = Modifier
-                                    .size(26.dp)
-                                    .clip(RoundedCornerShape(6.dp))
-                            )
-                            Spacer(Modifier.width(8.dp))
-                            Text(
-                                "LierSync",
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.Bold,
-                                color = TextMain
-                            )
-                            Spacer(Modifier.width(6.dp))
-                            Surface(
-                                color = BgElevated,
-                                shape = RoundedCornerShape(4.dp),
-                                border = BorderStroke(1.dp, AccentTeal.copy(alpha = 0.35f))
-                            ) {
-                                Text(
-                                    "v1.2",
-                                    color = AccentTeal,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                )
-                            }
-                        }
-                        Spacer(Modifier.height(2.dp))
-                        Text(
-                            "${tr(lang, "Мой адрес", "My address")}: $myAddress · ${tr(lang, "Пиров", "Peers")}: ${peers.size}",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = AccentTeal
-                        )
-                    }
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        IconButton(onClick = { copyToPhoneClipboard(context, myAddress, "LierSync Address") }) {
-                            Icon(
-                                imageVector = LierIcons.Copy,
-                                contentDescription = tr(lang, "Копировать адрес", "Copy address"),
-                                tint = TextMain,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
-                        IconButton(onClick = { showSettings = true }) {
-                            Icon(
-                                imageVector = Icons.Rounded.Settings,
-                                contentDescription = tr(lang, "Настройки", "Settings"),
-                                tint = TextMain,
-                                modifier = Modifier.size(19.dp)
-                            )
-                        }
-                        IconButton(onClick = { showAbout = true }) {
-                            Icon(
-                                imageVector = Icons.Rounded.Info,
-                                contentDescription = tr(lang, "О программе", "About"),
-                                tint = TextMuted,
-                                modifier = Modifier.size(19.dp)
-                            )
-                        }
-                    }
-                }
-            }
+            LierTopBar(
+                lang = lang,
+                onOpenSettings = { showSettings = true },
+                onOpenAbout = { showAbout = true }
+            )
         },
         bottomBar = {
             NavigationBar(containerColor = BgSurface) {
@@ -619,19 +283,456 @@ fun LierSyncMobileApp() {
 }
 
 @Composable
-private fun LierCard(content: @Composable () -> Unit) {
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(containerColor = BgSurface),
-        border = CardBorder,
-        shape = CardShape
+private fun LierTopBar(
+    lang: String,
+    onOpenSettings: () -> Unit,
+    onOpenAbout: () -> Unit
+) {
+    val context = LocalContext.current
+    val nodeInfo by LierSyncState.nodeInfo.collectAsState()
+    val peers by LierSyncState.peers.collectAsState()
+    val myAddress = remember(nodeInfo, lang) { formatMyAddress(nodeInfo, lang) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 6.dp)
+            .clip(CardShape)
+            .background(BgSurface)
+            .border(CardBorder, CardShape)
+            .padding(horizontal = 12.dp, vertical = 10.dp)
     ) {
-        Column(
-            modifier = Modifier.padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            content()
+            Column(modifier = Modifier.weight(1f)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Image(
+                        painter = painterResource(org.larevole.liersync.R.drawable.ic_logo),
+                        contentDescription = "LierSync",
+                        modifier = Modifier
+                            .size(26.dp)
+                            .clip(RoundedCornerShape(6.dp))
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        "LierSync",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = TextMain
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Surface(
+                        color = BgElevated,
+                        shape = RoundedCornerShape(4.dp),
+                        border = BorderStroke(1.dp, AccentTeal.copy(alpha = 0.35f))
+                    ) {
+                        Text(
+                            "v1.3",
+                            color = AccentTeal,
+                            style = MaterialTheme.typography.labelSmall,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    "${tr(lang, "Мой адрес", "My address")}: $myAddress · ${tr(lang, "Пиров", "Peers")}: ${peers.size}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = AccentTeal
+                )
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = { copyToPhoneClipboard(context, myAddress, "LierSync Address") }) {
+                    Icon(
+                        imageVector = LierIcons.Copy,
+                        contentDescription = tr(lang, "Копировать адрес", "Copy address"),
+                        tint = TextMain,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+                IconButton(onClick = onOpenSettings) {
+                    Icon(
+                        imageVector = Icons.Rounded.Settings,
+                        contentDescription = tr(lang, "Настройки", "Settings"),
+                        tint = TextMain,
+                        modifier = Modifier.size(19.dp)
+                    )
+                }
+                IconButton(onClick = onOpenAbout) {
+                    Icon(
+                        imageVector = Icons.Rounded.Info,
+                        contentDescription = tr(lang, "О программе", "About"),
+                        tint = TextMuted,
+                        modifier = Modifier.size(19.dp)
+                    )
+                }
+            }
         }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SettingsDialog(lang: String, onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    val autoClip by LierSyncState.autoClipboard.collectAsState()
+    val ecoBackground by LierSyncState.ecoBackground.collectAsState()
+    val encryptTransport by LierSyncState.encryptTransport.collectAsState()
+    val whitelistOnly by LierSyncState.whitelistOnly.collectAsState()
+    val pairingPin by LierSyncState.pairingPin.collectAsState()
+    val trustedPeers by LierSyncState.trustedPeers.collectAsState()
+    val targetAddr by LierSyncState.targetAddr.collectAsState()
+    var pairPinInput by remember { mutableStateOf("") }
+    var pairStatus by remember { mutableStateOf("") }
+    val settingsScope = rememberCoroutineScope()
+    val pm = remember(context) { context.getSystemService(Context.POWER_SERVICE) as? PowerManager }
+    var ignoringBatteryOpt by remember {
+        mutableStateOf(
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                pm?.isIgnoringBatteryOptimizations(context.packageName) == true
+            } else {
+                true
+            }
+        )
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = BgSurface,
+        title = {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    imageVector = Icons.Rounded.Settings,
+                    contentDescription = null,
+                    tint = AccentTeal,
+                    modifier = Modifier.size(22.dp)
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(tr(lang, "Настройки", "Settings"), color = TextMain)
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    tr(lang, "Язык интерфейса", "Interface Language"),
+                    color = TextMain,
+                    fontWeight = FontWeight.SemiBold
+                )
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = lang == "ru",
+                        onClick = { LierSyncState.setLanguage("ru") },
+                        label = { Text("Русский") },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = AccentTeal,
+                            selectedLabelColor = BgBase
+                        )
+                    )
+                    FilterChip(
+                        selected = lang == "en",
+                        onClick = { LierSyncState.setLanguage("en") },
+                        label = { Text("English") },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = AccentTeal,
+                            selectedLabelColor = BgBase
+                        )
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        tr(lang, "Автосинхронизация буфера", "Auto-sync clipboard"),
+                        color = TextMain,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Switch(
+                        checked = autoClip,
+                        onCheckedChange = { LierSyncState.setAutoClipboard(it) },
+                        colors = SwitchDefaults.colors(checkedTrackColor = AccentTeal, checkedThumbColor = BgBase)
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            tr(lang, "Экономичный фон (батарея)", "Eco background (battery saver)"),
+                            color = TextMain
+                        )
+                        Text(
+                            tr(
+                                lang,
+                                "Редкий discovery + FileObserver (приём и буфер работают мгновенно)",
+                                "Low-rate discovery + FileObserver (receives & clipboard stay instant)"
+                            ),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TextMuted
+                        )
+                    }
+                    Switch(
+                        checked = ecoBackground,
+                        onCheckedChange = { LierSyncState.setEcoBackground(it) },
+                        colors = SwitchDefaults.colors(checkedTrackColor = AccentTeal, checkedThumbColor = BgBase)
+                    )
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !ignoringBatteryOpt) {
+                    OutlinedButton(
+                        onClick = {
+                            val intent = Intent(
+                                Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                                Uri.parse("package:${context.packageName}")
+                            )
+                            runCatching { context.startActivity(intent) }
+                            ignoringBatteryOpt = pm?.isIgnoringBatteryOptimizations(context.packageName) == true
+                        },
+                        border = TealBorder,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            tr(
+                                lang,
+                                "Не ограничивать заряд батареи (для долгой работы в фоне)",
+                                "Disable battery optimization (stay alive in background)"
+                            ),
+                            color = AccentTeal,
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                    }
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    Text(
+                        tr(
+                            lang,
+                            "✓ Оптимизация батареи отключена — сервис не усыпляется системой",
+                            "✓ Battery optimization disabled — background service stays alive"
+                        ),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = AccentTeal
+                    )
+                }
+
+                Text(
+                    tr(lang, "Безопасность и сопряжение", "Security & Pairing"),
+                    color = TextMain,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        tr(lang, "Шифрование (X25519 + ChaCha20)", "Encryption (X25519 + ChaCha20)"),
+                        color = TextMain,
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Switch(
+                        checked = encryptTransport,
+                        onCheckedChange = { LierSyncState.setEncryptTransport(it) },
+                        colors = SwitchDefaults.colors(checkedTrackColor = AccentTeal, checkedThumbColor = BgBase)
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        tr(lang, "Только белый список", "Trusted whitelist only"),
+                        color = TextMain,
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Switch(
+                        checked = whitelistOnly,
+                        onCheckedChange = { LierSyncState.setWhitelistOnly(it) },
+                        colors = SwitchDefaults.colors(checkedTrackColor = AccentTeal, checkedThumbColor = BgBase)
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        "${tr(lang, "Мой PIN", "My PIN")}: $pairingPin",
+                        color = AccentTeal,
+                        fontWeight = FontWeight.Bold
+                    )
+                    TextButton(onClick = { LierSyncState.rotatePairingPin() }) {
+                        Text(tr(lang, "Новый PIN", "Rotate"), color = AccentTeal)
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedTextField(
+                        value = pairPinInput,
+                        onValueChange = { s -> pairPinInput = s.filter { it.isDigit() }.take(8) },
+                        label = { Text(tr(lang, "PIN ПК", "Peer PIN")) },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Button(
+                        onClick = {
+                            val pin = pairPinInput.trim()
+                            val addr = LierSyncService.activeTargetAddrs().firstOrNull() ?: targetAddr
+                            if (pin.isEmpty()) {
+                                pairStatus = tr(lang, "Введите PIN", "Enter PIN")
+                            } else {
+                                pairStatus = tr(lang, "Сопряжение...", "Pairing...")
+                                settingsScope.launch(Dispatchers.IO) {
+                                    val res = LierSyncNative.pairWithPeerJson(addr, pin)
+                                    val obj = runCatching { JSONObject(res) }.getOrNull()
+                                    if (obj?.optBoolean("ok") == true) {
+                                        val item = org.larevole.liersync.nativebridge.TrustedPeerItem(
+                                            deviceId = obj.optString("device_id"),
+                                            deviceName = obj.optString("device_name"),
+                                            fingerprint = obj.optString("fingerprint"),
+                                            addedAt = obj.optString("added_at")
+                                        )
+                                        LierSyncState.addTrustedPeer(item)
+                                        pairStatus = "${tr(lang, "Сопряжено", "Paired")}: ${item.deviceName}"
+                                    } else {
+                                        pairStatus = "${tr(lang, "Ошибка", "Error")}: ${obj?.optString("error") ?: res}"
+                                    }
+                                }
+                            }
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = AccentTeal, contentColor = BgBase)
+                    ) {
+                        Text(tr(lang, "Сопрячь", "Pair"))
+                    }
+                }
+                if (pairStatus.isNotEmpty()) {
+                    Text(pairStatus, style = MaterialTheme.typography.labelSmall, color = AccentTeal)
+                }
+                if (trustedPeers.isNotEmpty()) {
+                    Text(
+                        tr(lang, "Доверенные устройства:", "Trusted devices:"),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = TextMuted
+                    )
+                    trustedPeers.forEach { tp ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                "${tp.deviceName} (${tp.fingerprint})",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = TextMain,
+                                modifier = Modifier.weight(1f)
+                            )
+                            IconButton(onClick = { LierSyncState.removeTrustedPeer(tp.deviceId) }) {
+                                Icon(LierIcons.Trash, contentDescription = null, tint = AccentRed, modifier = Modifier.size(16.dp))
+                            }
+                        }
+                    }
+                }
+
+                Text(
+                    "${tr(lang, "Папка приёма", "Downloads folder")}: Download/LierSync",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextMuted
+                )
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !Environment.isExternalStorageManager()) {
+                    OutlinedButton(
+                        onClick = {
+                            val intent = Intent(
+                                Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                                Uri.parse("package:${context.packageName}")
+                            )
+                            runCatching { context.startActivity(intent) }
+                        },
+                        border = TealBorder,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            tr(
+                                lang,
+                                "Доступ ко всем папкам (опционально)",
+                                "All-files folder access (optional)"
+                            ),
+                            color = AccentTeal,
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text(tr(lang, "Закрыть", "Close"), color = AccentTeal)
+            }
+        }
+    )
+}
+
+@Composable
+private fun AboutDialog(lang: String, onDismiss: () -> Unit) {
+    val nodeInfo by LierSyncState.nodeInfo.collectAsState()
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = BgSurface,
+        title = {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Image(
+                    painter = painterResource(org.larevole.liersync.R.drawable.ic_logo),
+                    contentDescription = "LierSync",
+                    modifier = Modifier
+                        .size(36.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                )
+                Spacer(Modifier.width(10.dp))
+                Text(tr(lang, "О программе LierSync", "About LierSync"), color = TextMain)
+            }
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("${tr(lang, "Версия", "Version")}: 1.3", color = AccentTeal, fontWeight = FontWeight.SemiBold)
+                Text("${tr(lang, "Разработчик", "Developer")}: LaRevole (LaRCorp)", color = TextMain)
+                Text("${tr(lang, "Лицензия", "License")}: GNU GPLv3 (GPL-3.0-only)", color = TextMuted)
+                Text("${tr(lang, "Сохранение файлов", "Saved files")}: Download/LierSync", color = TextMuted)
+                nodeInfo?.let {
+                    Text("${tr(lang, "Узел", "Node")}: ${it.deviceName} (${it.fingerprint})", color = TextMuted)
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text(tr(lang, "Закрыть", "Close"), color = AccentTeal)
+            }
+        }
+    )
+}
+
+@Composable
+private fun LierCard(content: @Composable () -> Unit) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(CardShape)
+            .background(BgSurface)
+            .border(CardBorder, CardShape)
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        content()
     }
 }
 
@@ -647,6 +748,9 @@ fun QuickSendScreen() {
     val lang by LierSyncState.language.collectAsState()
     val sendQueue = remember { mutableStateListOf<String>() }
     var pingStatus by remember { mutableStateOf("") }
+    var historySearch by remember { mutableStateOf("") }
+    var historyFilter by remember { mutableStateOf("all") }
+    val trustedPeers by LierSyncState.trustedPeers.collectAsState()
 
     LaunchedEffect(pendingShare) {
         if (pendingShare.isNotEmpty()) {
@@ -666,11 +770,29 @@ fun QuickSendScreen() {
         }
     }
 
+    val filteredHistory = remember(transferHistory, historySearch, historyFilter) {
+        val needle = historySearch.trim()
+        transferHistory.filter { item ->
+            val matchesFilter = when (historyFilter) {
+                "sent" -> item.isSent
+                "recv" -> !item.isSent
+                else -> true
+            }
+            val matchesSearch = needle.isEmpty() ||
+                item.fileName.contains(needle, ignoreCase = true) ||
+                item.peer.contains(needle, ignoreCase = true)
+            matchesFilter && matchesSearch
+        }.take(25)
+    }
+
+    val recentLogs = remember(logs) { logs.take(20) }
+
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(top = 4.dp, bottom = 16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        item(key = "qs_recipient") {
+        item(key = "qs_recipient", contentType = "qs_card") {
             LierCard {
                 Text(tr(lang, "1. Получатель", "1. Recipient"), fontWeight = FontWeight.SemiBold, color = TextMain)
                 if (peers.isEmpty()) {
@@ -686,6 +808,8 @@ fun QuickSendScreen() {
                 } else {
                     peers.forEach { peer ->
                         val isSelected = peer.addr == targetAddr
+                        val isTrusted = trustedPeers.any { it.deviceId == peer.deviceId || it.deviceName == peer.deviceName }
+                        val trustLabel = if (isTrusted) tr(lang, " · Доверенный", " · Trusted") else ""
                         OutlinedButton(
                             onClick = { LierSyncState.setTargetAddr(peer.addr) },
                             modifier = Modifier.fillMaxWidth(),
@@ -701,7 +825,7 @@ fun QuickSendScreen() {
                                 Spacer(Modifier.width(6.dp))
                             }
                             Text(
-                                "${peer.deviceName} (${peer.os}) — ${peer.addr}",
+                                "● ${peer.deviceName} (${peer.os}) — ${peer.addr}$trustLabel",
                                 color = if (isSelected) AccentTeal else TextMain
                             )
                         }
@@ -740,7 +864,7 @@ fun QuickSendScreen() {
             }
         }
 
-        item(key = "qs_files") {
+        item(key = "qs_files", contentType = "qs_card") {
             LierCard {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -796,19 +920,49 @@ fun QuickSendScreen() {
         }
 
         if (transferHistory.isNotEmpty()) {
-            item(key = "qs_hist_header") {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(tr(lang, "История передач", "Transfer history"), fontWeight = FontWeight.SemiBold, color = TextMain)
-                    TextButton(onClick = { LierSyncState.clearTransferHistory() }) {
-                        Text(tr(lang, "Очистить", "Clear"), color = TextMuted)
+            item(key = "qs_hist_header", contentType = "qs_hist_header") {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(tr(lang, "История передач", "Transfer history"), fontWeight = FontWeight.SemiBold, color = TextMain)
+                        TextButton(onClick = { LierSyncState.clearTransferHistory() }) {
+                            Text(tr(lang, "Очистить", "Clear"), color = TextMuted)
+                        }
+                    }
+                    OutlinedTextField(
+                        value = historySearch,
+                        onValueChange = { historySearch = it },
+                        label = { Text(tr(lang, "Поиск по файлу или пиру", "Search file or peer")) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(
+                            "all" to tr(lang, "Все", "All"),
+                            "sent" to tr(lang, "Отпр.", "Sent"),
+                            "recv" to tr(lang, "Получ.", "Recv")
+                        ).forEach { (key, label) ->
+                            FilterChip(
+                                selected = historyFilter == key,
+                                onClick = { historyFilter = key },
+                                label = { Text(label) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = AccentTeal,
+                                    selectedLabelColor = BgBase
+                                )
+                            )
+                        }
                     }
                 }
             }
-            items(transferHistory.take(15), key = { it.id }) { item ->
+            items(
+                items = filteredHistory,
+                key = { it.id },
+                contentType = { "qs_hist_item" }
+            ) { item ->
                 LierCard {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -850,11 +1004,15 @@ fun QuickSendScreen() {
             }
         }
 
-        item(key = "qs_logs_header") {
+        item(key = "qs_logs_header", contentType = "qs_logs_header") {
             Text(tr(lang, "Журнал событий", "Event log"), fontWeight = FontWeight.SemiBold, color = TextMain)
         }
-        items(logs.take(20)) { line ->
-            Text(line, style = MaterialTheme.typography.bodySmall, color = TextMuted)
+        items(
+            items = recentLogs,
+            key = { it.id },
+            contentType = { "qs_log_row" }
+        ) { entry ->
+            Text(entry.text, style = MaterialTheme.typography.bodySmall, color = TextMuted)
         }
     }
 }
@@ -900,9 +1058,10 @@ fun FolderSyncScreen() {
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(top = 4.dp, bottom = 16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        item(key = "sync_add") {
+        item(key = "sync_add", contentType = "sync_add") {
             LierCard {
                 Text(tr(lang, "Общие папки (блоки 128 КБ)", "Shared Folders (128 KB blocks)"), fontWeight = FontWeight.SemiBold, color = TextMain)
                 OutlinedTextField(
@@ -1050,7 +1209,7 @@ fun FolderSyncScreen() {
             }
         }
 
-        items(folders, key = { it.id }) { folder ->
+        items(folders, key = { it.id }, contentType = { "sync_folder" }) { folder ->
             LierCard {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -1157,12 +1316,21 @@ fun ClipboardScreen() {
     val targetAddr by LierSyncState.targetAddr.collectAsState()
     val history by LierSyncState.clipboardHistory.collectAsState()
     val lang by LierSyncState.language.collectAsState()
+    var localPreview by remember {
+        mutableStateOf(
+            runCatching {
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
+            }.getOrDefault("")
+        )
+    }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(top = 4.dp, bottom = 16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        item(key = "cb_controls") {
+        item(key = "cb_controls", contentType = "cb_controls") {
             LierCard {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -1210,22 +1378,59 @@ fun ClipboardScreen() {
                 }
             }
         }
-        items(history, key = { "${it.time}_${it.direction}_${it.preview.hashCode()}" }) { rec ->
+        item(key = "cb_local_preview", contentType = "cb_preview") {
+            LierCard {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(tr(lang, "Текущий буфер телефона", "Current phone clipboard"), fontWeight = FontWeight.SemiBold, color = TextMain)
+                    TextButton(onClick = {
+                        localPreview = runCatching {
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
+                        }.getOrDefault("")
+                    }) {
+                        Text(tr(lang, "Обновить", "Refresh"), color = AccentTeal)
+                    }
+                }
+                Text(
+                    if (localPreview.isNotBlank()) localPreview.take(240) else tr(lang, "Буфер пуст", "Clipboard is empty"),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (localPreview.isNotBlank()) TextMain else TextMuted
+                )
+            }
+        }
+        items(
+            items = history,
+            key = { "${it.time}_${it.direction}_${it.preview.hashCode()}" },
+            contentType = { "cb_hist" }
+        ) { rec ->
             LierCard {
                 val isSent = rec.direction.contains("Отправ") || rec.direction.contains("Sent")
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(
-                        if (isSent) LierIcons.ArrowUp else LierIcons.ArrowDown,
-                        contentDescription = null,
-                        tint = if (isSent) AccentRed else AccentTeal,
-                        modifier = Modifier.size(14.dp)
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        "${if (isSent) tr(lang, "Отправлено", "Sent") else tr(lang, "Получено", "Received")} · ${rec.time} · ${rec.peer}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = TextMuted
-                    )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                        Icon(
+                            if (isSent) LierIcons.ArrowUp else LierIcons.ArrowDown,
+                            contentDescription = null,
+                            tint = if (isSent) AccentRed else AccentTeal,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            "${if (isSent) tr(lang, "Отправлено", "Sent") else tr(lang, "Получено", "Received")} · ${rec.time} · ${rec.peer}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TextMuted
+                        )
+                    }
+                    IconButton(onClick = { copyToPhoneClipboard(context, rec.preview, "LierSync Clipboard") }) {
+                        Icon(LierIcons.Copy, contentDescription = tr(lang, "Копировать", "Copy"), tint = AccentTeal, modifier = Modifier.size(16.dp))
+                    }
                 }
                 Text(rec.preview, style = MaterialTheme.typography.bodyMedium, color = TextMain)
             }
@@ -1250,10 +1455,13 @@ fun ChannelsScreen() {
     var pingResult by remember { mutableStateOf("") }
     var qrStatus by remember { mutableStateOf("") }
     val myAddr = remember(nodeInfo, lang) { formatMyAddress(nodeInfo, lang) }
-    val qrBitmap = remember(myAddr, pairingPin) {
-        if (myAddr.contains(":")) {
-            val bytes = LierSyncNative.generatePairingQrPng(myAddr, pairingPin, 340)
-            if (bytes.isNotEmpty()) BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap() else null
+    var qrBitmap by remember { mutableStateOf<ImageBitmap?>(null) }
+    LaunchedEffect(myAddr, pairingPin) {
+        qrBitmap = if (myAddr.contains(":")) {
+            withContext(Dispatchers.Default) {
+                val bytes = LierSyncNative.generatePairingQrPng(myAddr, pairingPin, 340)
+                if (bytes.isNotEmpty()) BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap() else null
+            }
         } else {
             null
         }
@@ -1308,9 +1516,10 @@ fun ChannelsScreen() {
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(top = 4.dp, bottom = 16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        item(key = "ch_diag") {
+        item(key = "ch_diag", contentType = "ch_diag") {
             LierCard {
                 Text(tr(lang, "Подключение и диагностика", "Connection & Diagnostics"), fontWeight = FontWeight.SemiBold, color = TextMain)
                 Text("${tr(lang, "Мой адрес", "My address")}: $myAddr", style = MaterialTheme.typography.bodyMedium, color = AccentTeal)
@@ -1368,11 +1577,12 @@ fun ChannelsScreen() {
                 if (qrStatus.isNotEmpty()) {
                     Text(qrStatus, style = MaterialTheme.typography.bodySmall, color = AccentTeal)
                 }
-                if (qrBitmap != null) {
+                val qrBmp = qrBitmap
+                if (qrBmp != null) {
                     Spacer(Modifier.height(4.dp))
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         Image(
-                            bitmap = qrBitmap,
+                            bitmap = qrBmp,
                             contentDescription = "LierSync QR",
                             modifier = Modifier
                                 .size(116.dp)
@@ -1468,7 +1678,7 @@ fun ChannelsScreen() {
             }
         }
 
-        items(channels, key = { it.medium }) { ch ->
+        items(channels, key = { it.medium }, contentType = { "ch_item" }) { ch ->
             LierCard {
                 Row(
                     modifier = Modifier.fillMaxWidth(),

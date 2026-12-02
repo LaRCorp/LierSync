@@ -1,6 +1,8 @@
 // LierSync — Copyright (C) 2026 LaRevole (LaRCorp) — GPL-3.0-only
 
-use lier_sync_core::{AppLanguage, ChannelPolicy, SyncDirection};
+use lier_sync_core::{
+    AppLanguage, AppTheme, ChannelPolicy, ConflictResolutionPolicy, SyncDirection,
+};
 use std::fmt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,6 +23,32 @@ impl fmt::Display for PolicyChoice {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThemeChoice(pub AppTheme, pub AppLanguage);
+
+impl fmt::Display for ThemeChoice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0.label(self.1))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConflictChoice(pub ConflictResolutionPolicy, pub AppLanguage);
+
+impl fmt::Display for ConflictChoice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let label = match (self.0, self.1) {
+            (ConflictResolutionPolicy::KeepBothCopy, AppLanguage::Ru) => "Создавать копию",
+            (ConflictResolutionPolicy::KeepLocal, AppLanguage::Ru) => "Оставлять локальный",
+            (ConflictResolutionPolicy::KeepRemote, AppLanguage::Ru) => "Брать удалённый",
+            (ConflictResolutionPolicy::KeepBothCopy, AppLanguage::En) => "Keep conflict copy",
+            (ConflictResolutionPolicy::KeepLocal, AppLanguage::En) => "Keep local",
+            (ConflictResolutionPolicy::KeepRemote, AppLanguage::En) => "Take remote",
+        };
+        f.write_str(label)
+    }
+}
+
 pub fn dir_choices(lang: AppLanguage) -> [DirChoice; 3] {
     [
         DirChoice(SyncDirection::Bidirectional, lang),
@@ -36,6 +64,22 @@ pub fn policy_choices(lang: AppLanguage) -> [PolicyChoice; 5] {
         PolicyChoice(ChannelPolicy::WifiDirectUsbOnly, lang),
         PolicyChoice(ChannelPolicy::BluetoothPreferred, lang),
         PolicyChoice(ChannelPolicy::InternetRelay, lang),
+    ]
+}
+
+pub fn theme_choices(lang: AppLanguage) -> [ThemeChoice; 3] {
+    [
+        ThemeChoice(AppTheme::Dark, lang),
+        ThemeChoice(AppTheme::Light, lang),
+        ThemeChoice(AppTheme::System, lang),
+    ]
+}
+
+pub fn conflict_choices(lang: AppLanguage) -> [ConflictChoice; 3] {
+    [
+        ConflictChoice(ConflictResolutionPolicy::KeepBothCopy, lang),
+        ConflictChoice(ConflictResolutionPolicy::KeepLocal, lang),
+        ConflictChoice(ConflictResolutionPolicy::KeepRemote, lang),
     ]
 }
 

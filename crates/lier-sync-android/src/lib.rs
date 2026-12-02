@@ -257,6 +257,14 @@ pub extern "system" fn Java_org_larevole_liersync_nativebridge_LierSyncNative_in
                     added_at: peer.added_at,
                 },
                 CoreEvent::Error(message) => MobileEventDto::Error { message },
+                CoreEvent::IncomingTransferRequest { responder, .. } => {
+                    if let Ok(mut guard) = responder.lock() {
+                        if let Some(tx) = guard.take() {
+                            let _ = tx.send(true);
+                        }
+                    }
+                    continue;
+                }
             };
             if let Ok(mut list) = events_sink.lock() {
                 list.push(dto);
@@ -859,5 +867,26 @@ pub extern "system" fn Java_org_larevole_liersync_nativebridge_LierSyncNative_pa
             &mut env,
             "{\"ok\":false,\"error\":\"Invalid LierSync QR code\"}",
         ),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_larevole_liersync_nativebridge_LierSyncNative_setPowerSaveMode(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    enabled: jni::sys::jboolean,
+) {
+    if let Some(state) = NODE.get() {
+        state.discovery.set_power_save(enabled != 0);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_larevole_liersync_nativebridge_LierSyncNative_triggerDiscovery(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+) {
+    if let Some(state) = NODE.get() {
+        state.discovery.trigger_now();
     }
 }

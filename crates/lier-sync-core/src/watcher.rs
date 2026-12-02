@@ -1,6 +1,7 @@
 // LierSync — Copyright (C) 2026 LaRevole (LaRCorp) — GPL-3.0-only
 
 use crate::config::AppLanguage;
+use crate::ignore::IgnoreRules;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
@@ -114,6 +115,7 @@ fn snapshot_dir(root: &Path) -> BTreeMap<String, (u64, i64)> {
     if !root.exists() {
         return map;
     }
+    let ignore_rules = IgnoreRules::load_for_dir(root);
     for entry in WalkDir::new(root)
         .follow_links(false)
         .into_iter()
@@ -126,7 +128,7 @@ fn snapshot_dir(root: &Path) -> BTreeMap<String, (u64, i64)> {
             continue;
         };
         let rel_str = rel.to_string_lossy().replace('\\', "/");
-        if rel_str.contains(".sync-conflict-") {
+        if rel_str.contains(".sync-conflict-") || ignore_rules.is_ignored(&rel_str, false) {
             continue;
         }
         if let Ok(meta) = entry.metadata() {
@@ -162,5 +164,26 @@ mod tests {
         assert_eq!(added, vec!["new.txt"]);
         assert_eq!(modified, vec!["edit.txt"]);
         assert_eq!(removed, vec!["gone.txt"]);
+    }
+
+    #[test]
+    fn snapshot_dir_ignores_liersyncignore_patterns() {
+        let dir = std::env::temp_dir().join(format!("liersync_watch_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("target")).unwrap();
+        std::fs::write(
+            dir.join(crate::ignore::IGNORE_FILE_NAME),
+            "target/\n*.log\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("target/out.bin"), b"ignored").unwrap();
+        std::fs::write(dir.join("app.log"), b"ignored").unwrap();
+        std::fs::write(dir.join("notes.txt"), b"tracked").unwrap();
+
+        let snap = snapshot_dir(&dir);
+        assert!(snap.contains_key("notes.txt"));
+        assert!(!snap.contains_key("target/out.bin"));
+        assert!(!snap.contains_key("app.log"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

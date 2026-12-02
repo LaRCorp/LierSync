@@ -24,6 +24,9 @@ pub enum LierError {
 
     #[error("Directory traversal error: {0}")]
     Walkdir(#[from] walkdir::Error),
+
+    #[error("Transfer cancelled")]
+    Cancelled,
 }
 
 pub type Result<T> = std::result::Result<T, LierError>;

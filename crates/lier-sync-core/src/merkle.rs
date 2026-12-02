@@ -1,6 +1,7 @@
 // LierSync — Copyright (C) 2026 LaRevole (LaRCorp) — GPL-3.0-only
 
 use crate::error::Result;
+use crate::ignore::IgnoreRules;
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -78,6 +79,8 @@ pub fn build_merkle_tree(root_dir: &Path) -> Result<MerkleTree> {
         });
     }
 
+    let ignore_rules = IgnoreRules::load_for_dir(root_dir);
+
     for entry in WalkDir::new(root_dir)
         .follow_links(false)
         .into_iter()
@@ -91,7 +94,7 @@ pub fn build_merkle_tree(root_dir: &Path) -> Result<MerkleTree> {
             Ok(p) => normalize_rel_path(p),
             Err(_) => continue,
         };
-        if rel.contains(".sync-conflict-") {
+        if rel.contains(".sync-conflict-") || ignore_rules.is_ignored(&rel, false) {
             continue;
         }
 
@@ -153,6 +156,15 @@ fn hash_file_chunks(path: &Path) -> Result<(String, Vec<ChunkInfo>)> {
     }
 
     Ok((format!("{:x}", file_hasher.finalize()), chunks))
+}
+
+/// Policy for handling files modified on both peers during synchronization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ConflictResolutionPolicy {
+    #[default]
+    KeepBothCopy,
+    KeepLocal,
+    KeepRemote,
 }
 
 /// Summary of differences between two Merkle trees (Compare & Sync preview).
@@ -315,5 +327,30 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir_a);
         let _ = fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn merkle_tree_respects_liersyncignore() {
+        let dir = std::env::temp_dir().join(format!("liersync_ign_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(dir.join("node_modules")).unwrap();
+        fs::create_dir_all(dir.join("src")).unwrap();
+
+        fs::write(
+            dir.join(crate::ignore::IGNORE_FILE_NAME),
+            "node_modules/\n*.tmp\n!keep.tmp\n",
+        )
+        .unwrap();
+        fs::write(dir.join("node_modules/pkg.js"), b"ignored").unwrap();
+        fs::write(dir.join("src/main.rs"), b"fn main() {}").unwrap();
+        fs::write(dir.join("cache.tmp"), b"ignored tmp").unwrap();
+        fs::write(dir.join("keep.tmp"), b"kept tmp").unwrap();
+
+        let tree = build_merkle_tree(&dir).unwrap();
+        assert!(tree.files.contains_key("src/main.rs"));
+        assert!(tree.files.contains_key("keep.tmp"));
+        assert!(!tree.files.contains_key("node_modules/pkg.js"));
+        assert!(!tree.files.contains_key("cache.tmp"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

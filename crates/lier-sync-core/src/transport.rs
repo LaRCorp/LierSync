@@ -9,29 +9,102 @@ use crate::discovery::{DiscoveryService, PeerInfo};
 use crate::error::{LierError, Result};
 use crate::identity::DeviceIdentity;
 use crate::merkle::{
-    CHUNK_SIZE, SyncPreview, build_merkle_tree, create_conflict_copy, diff_trees, hash_bytes,
-    hash_file, preview_sync, read_chunk, write_chunk,
+    CHUNK_SIZE, ConflictResolutionPolicy, SyncPreview, build_merkle_tree, create_conflict_copy,
+    diff_trees, hash_bytes, hash_file, preview_sync, read_chunk, write_chunk,
 };
 use crate::protocol::{Frame, read_frame_with, write_frame_with};
 use crate::security::{
     SecurityManager, SecurityPolicy, SessionCipher, StreamRole, derive_shared_secret,
     generate_ephemeral_keypair,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Read;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{RwLock, mpsc};
+use tokio::sync::{Notify, RwLock, mpsc, oneshot};
 use uuid::Uuid;
 
 pub const DEFAULT_P2P_PORT: u16 = 47789;
 
+#[derive(Clone, Default)]
+pub struct TransferControl {
+    paused: Arc<AtomicBool>,
+    cancelled: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+}
+
+impl TransferControl {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn pause(&self) {
+        self.paused.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    pub fn resume(&self) {
+        self.paused.store(false, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::SeqCst)
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    pub async fn check_or_wait(&self) -> Result<()> {
+        loop {
+            if self.is_cancelled() {
+                return Err(LierError::Cancelled);
+            }
+            if !self.is_paused() {
+                return Ok(());
+            }
+            self.notify.notified().await;
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TransferProgress {
+    pub file_index: usize,
+    pub total_files: usize,
+    pub file_sent_bytes: u64,
+    pub file_total_bytes: u64,
+    pub total_sent_bytes: u64,
+    pub total_bytes: u64,
+    pub rel_path: String,
+}
+
+#[derive(Clone, Default)]
+pub struct ServerOptions {
+    pub confirm_incoming_files: Arc<AtomicBool>,
+}
+
 #[derive(Debug, Clone)]
 pub enum CoreEvent {
+    IncomingTransferRequest {
+        transfer_id: String,
+        from_peer: String,
+        file_name: String,
+        rel_path: Option<String>,
+        file_size: u64,
+        responder: Arc<Mutex<Option<oneshot::Sender<bool>>>>,
+    },
     IncomingFile {
         from_peer: String,
         file_name: String,
@@ -125,6 +198,33 @@ pub async fn start_p2p_server_secure(
     security: SecurityManager,
     events: mpsc::Sender<CoreEvent>,
 ) -> Result<SocketAddr> {
+    start_p2p_server_with_options(
+        bind_addr,
+        identity,
+        receive_dir,
+        folders,
+        clipboard_guard,
+        discovery,
+        security,
+        ServerOptions::default(),
+        events,
+    )
+    .await
+}
+
+/// Start the P2P TCP server with `SecurityManager` and `ServerOptions` (such as interactive approval).
+#[allow(clippy::too_many_arguments)]
+pub async fn start_p2p_server_with_options(
+    bind_addr: SocketAddr,
+    identity: DeviceIdentity,
+    receive_dir: PathBuf,
+    folders: SharedFolderRegistry,
+    clipboard_guard: ClipboardGuard,
+    discovery: DiscoveryService,
+    security: SecurityManager,
+    options: ServerOptions,
+    events: mpsc::Sender<CoreEvent>,
+) -> Result<SocketAddr> {
     fs::create_dir_all(&receive_dir)?;
     let listener = TcpListener::bind(bind_addr).await?;
     let local_addr = listener.local_addr()?;
@@ -140,6 +240,7 @@ pub async fn start_p2p_server_secure(
                     let cb = clipboard_guard.clone();
                     let disc = discovery.clone();
                     let sec = security.clone();
+                    let opts = options.clone();
                     let ev = events.clone();
                     tokio::spawn(async move {
                         if let Err(e) = handle_connection(
@@ -152,6 +253,7 @@ pub async fn start_p2p_server_secure(
                             cb,
                             disc,
                             sec,
+                            opts,
                             ev.clone(),
                         )
                         .await
@@ -181,6 +283,7 @@ async fn handle_connection(
     clipboard_guard: ClipboardGuard,
     discovery: DiscoveryService,
     security: SecurityManager,
+    options: ServerOptions,
     events: mpsc::Sender<CoreEvent>,
 ) -> Result<()> {
     let mut peer_name = "Unknown".to_string();
@@ -316,6 +419,37 @@ async fn handle_connection(
                     )
                     .await?;
                     continue;
+                }
+                if options.confirm_incoming_files.load(Ordering::Relaxed) {
+                    let (tx, rx) = oneshot::channel();
+                    let req = CoreEvent::IncomingTransferRequest {
+                        transfer_id: transfer_id.clone(),
+                        from_peer: peer_name.clone(),
+                        file_name: file_name.clone(),
+                        rel_path: rel_path.clone(),
+                        file_size,
+                        responder: Arc::new(Mutex::new(Some(tx))),
+                    };
+                    let allowed = if events.send(req).await.is_ok() {
+                        matches!(
+                            tokio::time::timeout(std::time::Duration::from_secs(60), rx).await,
+                            Ok(Ok(true))
+                        )
+                    } else {
+                        false
+                    };
+                    if !allowed {
+                        write_frame_with(
+                            &mut stream,
+                            &Frame::QuickSendAccept {
+                                transfer_id,
+                                accepted: false,
+                            },
+                            &mut cipher,
+                        )
+                        .await?;
+                        continue;
+                    }
                 }
                 let rel_for_event = rel_path.clone();
                 let dest_path = if let Some(rel) = rel_path {
@@ -679,6 +813,11 @@ async fn handle_connection(
         }
     }
 
+    for (_, (partial_path, _, _, _, file)) in active_transfers.drain() {
+        drop(file);
+        let _ = fs::remove_file(partial_path);
+    }
+
     let _ = stream.shutdown().await;
     Ok(())
 }
@@ -856,6 +995,31 @@ pub async fn send_quick_batch<F>(
 where
     F: FnMut(usize, usize, u64, u64, &str),
 {
+    let control = TransferControl::new();
+    send_quick_batch_controlled(addr, identity, paths, &control, |p| {
+        on_progress(
+            p.file_index,
+            p.total_files,
+            p.total_sent_bytes,
+            p.total_bytes,
+            &p.rel_path,
+        );
+    })
+    .await
+}
+
+/// Send files/folders with pause/resume/cancel control and per-file + batch progress telemetry.
+pub async fn send_quick_batch_controlled<F>(
+    addr: SocketAddr,
+    identity: &DeviceIdentity,
+    paths: &[PathBuf],
+    control: &TransferControl,
+    mut on_progress: F,
+) -> Result<usize>
+where
+    F: FnMut(TransferProgress),
+{
+    control.check_or_wait().await?;
     let items = expand_paths_for_send(paths)?;
     if items.is_empty() {
         return Ok(0);
@@ -869,6 +1033,7 @@ where
     let mut buf = vec![0u8; CHUNK_SIZE];
 
     for (idx, item) in items.iter().enumerate() {
+        control.check_or_wait().await?;
         let sha256 = hash_file(&item.abs_path)?;
         let transfer_id = Uuid::new_v4().to_string();
         let file_name = item
@@ -904,9 +1069,20 @@ where
             _ => return Err(LierError::Protocol("Unexpected response to offer".into())),
         }
 
+        on_progress(TransferProgress {
+            file_index: idx + 1,
+            total_files,
+            file_sent_bytes: 0,
+            file_total_bytes: item.size,
+            total_sent_bytes: sent_bytes_all,
+            total_bytes,
+            rel_path: item.rel_path.clone(),
+        });
+
         let mut file = File::open(&item.abs_path)?;
         let mut offset = 0u64;
         loop {
+            control.check_or_wait().await?;
             let n = file.read(&mut buf)?;
             if n == 0 {
                 break;
@@ -923,13 +1099,15 @@ where
             .await?;
             offset += n as u64;
             sent_bytes_all += n as u64;
-            on_progress(
-                idx + 1,
+            on_progress(TransferProgress {
+                file_index: idx + 1,
                 total_files,
-                sent_bytes_all,
+                file_sent_bytes: offset,
+                file_total_bytes: item.size,
+                total_sent_bytes: sent_bytes_all,
                 total_bytes,
-                &item.rel_path,
-            );
+                rel_path: item.rel_path.clone(),
+            });
         }
 
         write_frame_with(
@@ -1181,17 +1359,117 @@ pub async fn sync_folder_by_direction(
     local_dir: &Path,
     direction: SyncDirection,
 ) -> Result<usize> {
+    sync_folder_with_policy(
+        addr,
+        identity,
+        folder_id,
+        local_dir,
+        direction,
+        ConflictResolutionPolicy::KeepBothCopy,
+    )
+    .await
+}
+
+/// Synchronize a folder with an explicit `ConflictResolutionPolicy`.
+pub async fn sync_folder_with_policy(
+    addr: SocketAddr,
+    identity: &DeviceIdentity,
+    folder_id: &str,
+    local_dir: &Path,
+    direction: SyncDirection,
+    policy: ConflictResolutionPolicy,
+) -> Result<usize> {
     match direction {
         SyncDirection::ReceiveOnly => {
-            sync_folder_from_peer(addr, identity, folder_id, local_dir).await
+            sync_folder_from_peer_with_policy(addr, identity, folder_id, local_dir, policy).await
         }
         SyncDirection::SendOnly => push_folder_to_peer(addr, identity, folder_id, local_dir).await,
-        SyncDirection::Bidirectional => {
-            let pulled = sync_folder_from_peer(addr, identity, folder_id, local_dir).await?;
-            let pushed = push_folder_to_peer(addr, identity, folder_id, local_dir).await?;
-            Ok(pulled + pushed)
+        SyncDirection::Bidirectional => match policy {
+            ConflictResolutionPolicy::KeepLocal => {
+                let pushed = push_folder_to_peer(addr, identity, folder_id, local_dir).await?;
+                let pulled =
+                    sync_folder_from_peer_with_policy(addr, identity, folder_id, local_dir, policy)
+                        .await?;
+                Ok(pushed + pulled)
+            }
+            _ => {
+                let pulled =
+                    sync_folder_from_peer_with_policy(addr, identity, folder_id, local_dir, policy)
+                        .await?;
+                let pushed = push_folder_to_peer(addr, identity, folder_id, local_dir).await?;
+                Ok(pulled + pushed)
+            }
+        },
+    }
+}
+
+async fn sync_folder_from_peer_with_policy(
+    addr: SocketAddr,
+    identity: &DeviceIdentity,
+    folder_id: &str,
+    local_dir: &Path,
+    policy: ConflictResolutionPolicy,
+) -> Result<usize> {
+    fs::create_dir_all(local_dir)?;
+    let (mut stream, mut cipher, _) = connect_secure(addr, identity, Some(8)).await?;
+
+    write_frame_with(
+        &mut stream,
+        &Frame::SyncTreeRequest {
+            folder_id: folder_id.to_string(),
+        },
+        &mut cipher,
+    )
+    .await?;
+
+    let remote_tree = match read_frame_with(&mut stream, &mut cipher).await? {
+        Some(Frame::SyncTreeResponse { tree, .. }) => tree,
+        Some(Frame::Error { message }) => return Err(LierError::Protocol(message)),
+        _ => return Err(LierError::Protocol("Expected SyncTreeResponse".into())),
+    };
+
+    let local_tree = build_merkle_tree(local_dir)?;
+    let diff = diff_trees(&remote_tree, &local_tree);
+
+    let skip_conflicts: HashSet<&str> = match policy {
+        ConflictResolutionPolicy::KeepBothCopy => {
+            for conflict_rel in &diff.conflicts {
+                if let Ok(path) = safe_join(local_dir, conflict_rel) {
+                    let _ = create_conflict_copy(&path);
+                }
+            }
+            HashSet::new()
+        }
+        ConflictResolutionPolicy::KeepRemote => HashSet::new(),
+        ConflictResolutionPolicy::KeepLocal => diff.conflicts.iter().map(|s| s.as_str()).collect(),
+    };
+
+    let mut fetched = 0usize;
+    for (rel_path, chunk_index) in &diff.chunks_to_fetch {
+        if skip_conflicts.contains(rel_path.as_str()) {
+            continue;
+        }
+        write_frame_with(
+            &mut stream,
+            &Frame::SyncChunkRequest {
+                folder_id: folder_id.to_string(),
+                rel_path: rel_path.clone(),
+                chunk_index: *chunk_index,
+            },
+            &mut cipher,
+        )
+        .await?;
+
+        if let Some(Frame::SyncChunkData { data, .. }) =
+            read_frame_with(&mut stream, &mut cipher).await?
+        {
+            let dest = safe_join(local_dir, rel_path)?;
+            write_chunk(&dest, *chunk_index, &data)?;
+            fetched += 1;
         }
     }
+
+    Ok(fetched)
 }
 
 /// Measure round-trip connectivity and retrieve remote peer name/OS via `Hello` handshake.
@@ -1368,4 +1646,223 @@ fn safe_join(root: &Path, rel: &str) -> Result<PathBuf> {
         }
     }
     Ok(root.join(clean))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    fn test_identity(name: &str) -> DeviceIdentity {
+        DeviceIdentity {
+            device_id: Uuid::new_v4().to_string(),
+            device_name: name.to_string(),
+            os: "test".to_string(),
+            fingerprint: "0123456789abcdef".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn quick_batch_controlled_transfers_and_supports_cancel() {
+        let base = std::env::temp_dir().join(format!("liersync_tx_{}", Uuid::new_v4()));
+        let rx_dir = base.join("rx");
+        let src_dir = base.join("src");
+        fs::create_dir_all(&rx_dir).unwrap();
+        fs::create_dir_all(&src_dir).unwrap();
+
+        let payload = vec![0xABu8; CHUNK_SIZE * 3 + 500];
+        let src_file = src_dir.join("big.bin");
+        fs::write(&src_file, &payload).unwrap();
+
+        let (ev_tx, mut ev_rx) = mpsc::channel(16);
+        let addr = start_p2p_server_with_options(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            test_identity("Server"),
+            rx_dir.clone(),
+            SharedFolderRegistry::new(),
+            ClipboardGuard::new(10),
+            DiscoveryService::new(),
+            SecurityManager::new(SecurityPolicy::default()),
+            ServerOptions::default(),
+            ev_tx,
+        )
+        .await
+        .unwrap();
+
+        // 1. Successful controlled transfer
+        let ctrl_ok = TransferControl::new();
+        let mut progress_count = 0usize;
+        let sent = send_quick_batch_controlled(
+            addr,
+            &test_identity("Client"),
+            &[src_file.clone()],
+            &ctrl_ok,
+            |_| {
+                progress_count += 1;
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(sent, 1);
+        assert!(progress_count >= 4);
+        let ev = tokio::time::timeout(std::time::Duration::from_secs(3), ev_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(ev, CoreEvent::IncomingFile { bytes, .. } if bytes == payload.len() as u64)
+        );
+        assert_eq!(fs::read(rx_dir.join("big.bin")).unwrap(), payload);
+
+        // 2. Cancelled mid-transfer
+        let ctrl_cancel = TransferControl::new();
+        let ctrl_trigger = ctrl_cancel.clone();
+        let res = send_quick_batch_controlled(
+            addr,
+            &test_identity("Client"),
+            &[src_file],
+            &ctrl_cancel,
+            move |p| {
+                if p.file_sent_bytes > 0 {
+                    ctrl_trigger.cancel();
+                }
+            },
+        )
+        .await;
+        assert!(matches!(res, Err(LierError::Cancelled)));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn confirm_incoming_files_accepts_and_rejects_offers() {
+        let base = std::env::temp_dir().join(format!("liersync_confirm_{}", Uuid::new_v4()));
+        let rx_dir = base.join("rx");
+        let src_dir = base.join("src");
+        fs::create_dir_all(&rx_dir).unwrap();
+        fs::create_dir_all(&src_dir).unwrap();
+
+        let src_file = src_dir.join("hello.txt");
+        fs::write(&src_file, b"confirm me").unwrap();
+
+        let (ev_tx, mut ev_rx) = mpsc::channel(16);
+        let opts = ServerOptions {
+            confirm_incoming_files: Arc::new(AtomicBool::new(true)),
+        };
+        let addr = start_p2p_server_with_options(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            test_identity("Server"),
+            rx_dir.clone(),
+            SharedFolderRegistry::new(),
+            ClipboardGuard::new(10),
+            DiscoveryService::new(),
+            SecurityManager::new(SecurityPolicy::default()),
+            opts,
+            ev_tx,
+        )
+        .await
+        .unwrap();
+
+        // Responder task: rejects first offer, accepts second offer
+        let responder_task = tokio::spawn(async move {
+            let mut count = 0;
+            while let Some(ev) = ev_rx.recv().await {
+                if let CoreEvent::IncomingTransferRequest { responder, .. } = ev {
+                    count += 1;
+                    let accept = count >= 2;
+                    if let Ok(mut guard) = responder.lock() {
+                        if let Some(tx) = guard.take() {
+                            let _ = tx.send(accept);
+                        }
+                    }
+                    if accept {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let client = test_identity("Client");
+        let rejected =
+            send_quick_batch(addr, &client, &[src_file.clone()], |_, _, _, _, _| {}).await;
+        assert!(rejected.is_err());
+        assert!(!rx_dir.join("hello.txt").exists());
+
+        let accepted = send_quick_batch(addr, &client, &[src_file], |_, _, _, _, _| {}).await;
+        assert_eq!(accepted.unwrap(), 1);
+        assert_eq!(fs::read(rx_dir.join("hello.txt")).unwrap(), b"confirm me");
+        let _ = responder_task.await;
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn sync_folder_with_policy_handles_keep_local_and_keep_remote() {
+        let base = std::env::temp_dir().join(format!("liersync_pol_{}", Uuid::new_v4()));
+        let remote_dir = base.join("remote");
+        let local_dir = base.join("local");
+        fs::create_dir_all(&remote_dir).unwrap();
+        fs::create_dir_all(&local_dir).unwrap();
+
+        // Write remote first (older mtime), then local (newer mtime) to simulate conflict candidate
+        fs::write(remote_dir.join("doc.txt"), b"remote-version").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        fs::write(local_dir.join("doc.txt"), b"local-newer").unwrap();
+
+        let reg = SharedFolderRegistry::new();
+        reg.register("docs".into(), remote_dir.clone()).await;
+
+        let (ev_tx, _ev_rx) = mpsc::channel(16);
+        let addr = start_p2p_server_with_options(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            test_identity("Server"),
+            base.join("rx"),
+            reg,
+            ClipboardGuard::new(10),
+            DiscoveryService::new(),
+            SecurityManager::new(SecurityPolicy::default()),
+            ServerOptions::default(),
+            ev_tx,
+        )
+        .await
+        .unwrap();
+
+        let client = test_identity("Client");
+        // KeepLocal should preserve local content and not create .sync-conflict copy
+        sync_folder_with_policy(
+            addr,
+            &client,
+            "docs",
+            &local_dir,
+            SyncDirection::ReceiveOnly,
+            ConflictResolutionPolicy::KeepLocal,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fs::read(local_dir.join("doc.txt")).unwrap(), b"local-newer");
+
+        // KeepRemote should overwrite local with remote content without creating .sync-conflict copy
+        sync_folder_with_policy(
+            addr,
+            &client,
+            "docs",
+            &local_dir,
+            SyncDirection::ReceiveOnly,
+            ConflictResolutionPolicy::KeepRemote,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            fs::read(local_dir.join("doc.txt")).unwrap(),
+            b"remote-version"
+        );
+        let conflict_files: Vec<_> = fs::read_dir(&local_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".sync-conflict-"))
+            .collect();
+        assert!(conflict_files.is_empty());
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

@@ -2,294 +2,62 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod assets;
+mod format;
 mod i18n;
+mod state;
+mod system;
+mod theme;
+mod tray;
+mod views;
 
-use chrono::Local;
-use i18n::{DirChoice, PolicyChoice, dir_choices, folder_status_label, policy_choices, tr};
-use iced::theme::Palette;
-use iced::widget::{
-    Space, button, checkbox, column, container, image as iced_image, pick_list, progress_bar, row,
-    rule, scrollable, svg, text, text_input,
+use assets::{
+    ICON_CHANNELS, ICON_CLIPBOARD, ICON_COPY, ICON_FOLDER, ICON_INFO, ICON_SEND, ICON_SETTINGS,
+    ICON_SYNC, LOGO_PNG, icon,
 };
+use chrono::Local;
+use format::{HistoryFilter, format_bytes};
+use i18n::{folder_status_label, tr};
+use iced::futures::{SinkExt, Stream};
+use iced::keyboard::{Key, key};
+use iced::widget::{Space, button, column, container, image as iced_image, row, stack, text};
 use iced::{
     Alignment, Background, Border, Color, Element, Fill, Size, Subscription, Task, Theme, event,
-    time, window,
+    stream, window,
 };
 use lier_sync_core::{
-    AppConfig, AppLanguage, BluetoothPeerInfo, ChannelDescriptor, ChannelPolicy,
-    ClipboardDirection, ClipboardGuard, CoreEvent, DEFAULT_P2P_PORT, DeviceIdentity,
-    DiscoveryService, EcosystemAppStatus, EcosystemBridgeContext, EcosystemBridgeEvent,
-    FolderChangeEvent, LIERSYNC_BRIDGE_PORT, PeerInfo, RemoteClipboardPayload, SecurityManager,
-    SecurityPolicy, SharedFolderConfig, SharedFolderRegistry, SyncDirection, SyncPreview,
-    TransferDirection, TransferRecord, build_pairing_uri, compare_folder_with_peer,
-    detect_local_ipv4s, fetch_clipboard_payload_from_peer, generate_qr_png,
-    get_clipboard_image_png, get_clipboard_text, list_paired_bluetooth_devices, pair_with_peer,
-    ping_peer, probe_channels_for_lang, probe_ecosystem_apps, select_active_medium,
+    AppConfig, ClipboardGuard, ConflictResolutionPolicy, CoreEvent, DEFAULT_P2P_PORT,
+    DeviceIdentity, DiscoveryService, EcosystemBridgeContext, EcosystemBridgeEvent,
+    IGNORE_FILE_NAME, IgnoreRules, LIERSYNC_BRIDGE_PORT, RemoteClipboardPayload, SecurityManager,
+    SecurityPolicy, ServerOptions, SharedFolderConfig, SharedFolderRegistry, SyncDirection,
+    TransferControl, TransferDirection, TransferRecord, build_pairing_uri,
+    compare_folder_with_peer, detect_local_ipv4s, fetch_clipboard_payload_from_peer,
+    generate_qr_png, get_clipboard_image_png, get_clipboard_text, list_paired_bluetooth_devices,
+    pair_with_peer, ping_peer, probe_channels_for_lang, probe_ecosystem_apps, select_active_medium,
     send_bluetooth_clipboard_image, send_bluetooth_clipboard_text, send_bluetooth_quick_batch,
-    send_clipboard_image_png, send_clipboard_text, send_quick_batch, set_clipboard_image_png,
-    set_clipboard_text, spawn_folder_watcher, start_bluetooth_server, start_ecosystem_bridge,
-    start_p2p_server_secure, sync_folder_by_direction,
+    send_clipboard_image_png, send_clipboard_text, send_quick_batch_controlled,
+    set_clipboard_image_png, set_clipboard_text, spawn_folder_watcher, start_bluetooth_server,
+    start_ecosystem_bridge, start_p2p_server_with_options, sync_folder_with_policy,
+    try_forward_paths_to_running_instance,
 };
+use state::{
+    ActiveTab, LierSyncApp, LocalClipboardPreview, Message, PendingIncomingOffer, ReceiverHandle,
+    SharedFolderItem, ToastItem, ToastKind, UiUpdate,
+};
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use system::{
+    install_windows_sendto, is_windows_sendto_installed, open_in_os, reveal_in_os,
+    send_os_notification, set_autostart, uninstall_windows_sendto,
+};
+use theme::{build_iced_theme, resolve_palette, secondary_btn_style, surface_card_style};
 use tokio::sync::mpsc;
-use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
-use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
-
-// LierTags-inspired Dark Crimson + Teal palette
-const BG_BASE: Color = Color::from_rgb(
-    0x12 as f32 / 255.0,
-    0x13 as f32 / 255.0,
-    0x16 as f32 / 255.0,
-);
-const BG_SURFACE: Color = Color::from_rgb(
-    0x1A as f32 / 255.0,
-    0x1B as f32 / 255.0,
-    0x20 as f32 / 255.0,
-);
-const BG_ELEVATED: Color = Color::from_rgb(
-    0x24 as f32 / 255.0,
-    0x26 as f32 / 255.0,
-    0x2E as f32 / 255.0,
-);
-const BORDER_COLOR: Color = Color::from_rgb(
-    0x33 as f32 / 255.0,
-    0x36 as f32 / 255.0,
-    0x42 as f32 / 255.0,
-);
-const ACCENT_TEAL: Color = Color::from_rgb(
-    0x39 as f32 / 255.0,
-    0xC5 as f32 / 255.0,
-    0xBB as f32 / 255.0,
-);
-const ACCENT_RED: Color = Color::from_rgb(
-    0x8B as f32 / 255.0,
-    0x00 as f32 / 255.0,
-    0x00 as f32 / 255.0,
-);
-const ACCENT_RED_HOVER: Color = Color::from_rgb(
-    0xA8 as f32 / 255.0,
-    0x13 as f32 / 255.0,
-    0x13 as f32 / 255.0,
-);
-const TEXT_MAIN: Color = Color::from_rgb(
-    0xE0 as f32 / 255.0,
-    0xE2 as f32 / 255.0,
-    0xEC as f32 / 255.0,
-);
-const TEXT_MUTED: Color = Color::from_rgb(
-    0x9E as f32 / 255.0,
-    0xA2 as f32 / 255.0,
-    0xB0 as f32 / 255.0,
-);
-
-const LOGO_PNG: &[u8] = include_bytes!("../assets/logo_128.png");
-const ICON_SEND: &[u8] = include_bytes!("../assets/icons/send.svg");
-const ICON_SYNC: &[u8] = include_bytes!("../assets/icons/sync.svg");
-const ICON_CLIPBOARD: &[u8] = include_bytes!("../assets/icons/clipboard.svg");
-const ICON_CHANNELS: &[u8] = include_bytes!("../assets/icons/channels.svg");
-const ICON_FILE: &[u8] = include_bytes!("../assets/icons/file.svg");
-const ICON_FOLDER: &[u8] = include_bytes!("../assets/icons/folder.svg");
-const ICON_TRASH: &[u8] = include_bytes!("../assets/icons/trash.svg");
-const ICON_SEARCH: &[u8] = include_bytes!("../assets/icons/search.svg");
-const ICON_PLUS: &[u8] = include_bytes!("../assets/icons/plus.svg");
-const ICON_CLOSE: &[u8] = include_bytes!("../assets/icons/close.svg");
-const ICON_COPY: &[u8] = include_bytes!("../assets/icons/copy.svg");
-const ICON_INFO: &[u8] = include_bytes!("../assets/icons/info.svg");
-const ICON_ARROW_UP: &[u8] = include_bytes!("../assets/icons/arrow_up.svg");
-const ICON_ARROW_DOWN: &[u8] = include_bytes!("../assets/icons/arrow_down.svg");
-const ICON_SETTINGS: &[u8] = include_bytes!("../assets/icons/settings.svg");
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ActiveTab {
-    QuickSend,
-    SyncFolders,
-    Clipboard,
-    Channels,
-    Settings,
-    About,
-}
-
-#[derive(Debug, Clone)]
-struct SharedFolderItem {
-    id: String,
-    path: PathBuf,
-    status: String,
-    remote_addr: String,
-    auto_sync: Arc<AtomicBool>,
-    direction: SyncDirection,
-    last_preview: Option<SyncPreview>,
-}
-
-struct TrayState {
-    tray: TrayIcon,
-    id_open: MenuId,
-    id_push_clip: MenuId,
-    id_pull_clip: MenuId,
-    id_open_downloads: MenuId,
-    id_exit: MenuId,
-    item_open: MenuItem,
-    item_push_clip: MenuItem,
-    item_pull_clip: MenuItem,
-    item_open_dl: MenuItem,
-    item_exit: MenuItem,
-}
-
-impl TrayState {
-    fn apply_language(&self, lang: AppLanguage) {
-        self.item_open
-            .set_text(tr(lang, "Открыть LierSync", "Open LierSync"));
-        self.item_push_clip
-            .set_text(tr(lang, "Отправить буфер", "Send clipboard"));
-        self.item_pull_clip
-            .set_text(tr(lang, "Получить буфер", "Pull clipboard"));
-        self.item_open_dl.set_text(tr(
-            lang,
-            "Открыть Загрузки\\LierSync",
-            "Open Downloads\\LierSync",
-        ));
-        self.item_exit.set_text(tr(lang, "Выход", "Exit"));
-        let _ = self.tray.set_tooltip(Some(tr(
-            lang,
-            "LierSync — работает в фоне",
-            "LierSync — running in background",
-        )));
-    }
-}
-
-#[derive(Debug, Clone)]
-enum UiUpdate {
-    Peers(Vec<PeerInfo>),
-    QuickSendProgress(f32, String),
-    QuickSendFinished(String),
-    SentFilesRecorded(Vec<TransferRecord>),
-    Log(String),
-    FolderStatus(String, String),
-    FolderChanged(FolderChangeEvent),
-    FolderPreview(String, SyncPreview),
-    PingResult(String),
-    PairFinished(String),
-    EcosystemApps(Vec<EcosystemAppStatus>),
-}
-
-#[derive(Debug, Clone)]
-enum Message {
-    Tick,
-    WindowCloseRequested(window::Id),
-    ShowOrFocusWindow,
-    HideToTray,
-    ExitApp,
-    SelectTab(ActiveTab),
-    SelectPeer(usize),
-    ManualAddrChanged(String),
-    CopyMyAddress,
-    PingTarget,
-    OpenDownloadsFolder,
-    OpenPath(PathBuf),
-    RevealPath(PathBuf),
-
-    // Quick Send
-    PickFiles,
-    PickFolderForSend,
-    FilesPicked(Vec<PathBuf>),
-    FileDropped(PathBuf),
-    RemoveQueuedItem(usize),
-    ClearQueue,
-    ClearTransferHistory,
-    SendBatch,
-
-    // Folder Sync
-    NewFolderIdChanged(String),
-    NewFolderRemoteChanged(String),
-    NewFolderDirectionSelected(SyncDirection),
-    PickSyncFolder,
-    SyncFolderPicked(Option<PathBuf>),
-    ToggleFolderAuto(usize, bool),
-    ChangeFolderDirection(usize, SyncDirection),
-    RemoveFolder(usize),
-    CompareFolder(usize),
-    SyncFolder(usize),
-
-    // Clipboard
-    ToggleAutoClipboard(bool),
-    SendClipboardNow,
-    PullClipboardNow,
-
-    // Channels & Settings
-    SelectChannelPolicy(ChannelPolicy),
-    RelayEndpointChanged(String),
-    SelectLanguage(AppLanguage),
-
-    // Security & Pairing
-    ToggleEncryptTransport(bool),
-    ToggleWhitelistOnly(bool),
-    RotatePairingPin,
-    PairPinInputChanged(String),
-    PairTargetPeer,
-    RemoveTrustedPeer(String),
-
-    // Bluetooth & System Share
-    RefreshBtDevices,
-    SelectBtDevice(String),
-    SendClipboardBluetooth,
-    SendQueueBluetooth,
-    InstallSendToShortcut,
-    RefreshEcosystem,
-}
-
-struct LierSyncApp {
-    rt: Arc<tokio::runtime::Runtime>,
-    main_window: Option<window::Id>,
-    tray: Option<TrayState>,
-    logo_handle: iced_image::Handle,
-    qr_handle: iced_image::Handle,
-    language: AppLanguage,
-    identity: DeviceIdentity,
-    security: SecurityManager,
-    pair_pin_input: String,
-    pair_status: String,
-    bt_devices: Vec<BluetoothPeerInfo>,
-    selected_bt_mac: String,
-    p2p_port: u16,
-    bridge_port: u16,
-    ecosystem_apps: Vec<EcosystemAppStatus>,
-    local_addr_label: String,
-    receive_dir: PathBuf,
-    tab: ActiveTab,
-
-    peers: Vec<PeerInfo>,
-    selected_peer_idx: Option<usize>,
-    manual_addr: String,
-    ping_status: String,
-
-    send_queue: Vec<PathBuf>,
-    transfer_history: Vec<TransferRecord>,
-    send_progress: f32,
-    send_status: String,
-
-    shared_folders: Vec<SharedFolderItem>,
-    new_folder_id: String,
-    new_folder_remote: String,
-    new_folder_direction: SyncDirection,
-    folder_registry: SharedFolderRegistry,
-
-    auto_clipboard: bool,
-    auto_clipboard_flag: Arc<AtomicBool>,
-    clipboard_targets: Arc<Mutex<Vec<SocketAddr>>>,
-    clipboard_guard: ClipboardGuard,
-
-    channel_policy: ChannelPolicy,
-    relay_endpoint: String,
-    channels: Vec<ChannelDescriptor>,
-
-    logs: Vec<String>,
-    ui_rx: Arc<Mutex<mpsc::Receiver<UiUpdate>>>,
-    ui_tx: mpsc::Sender<UiUpdate>,
-    core_rx: Arc<Mutex<mpsc::Receiver<CoreEvent>>>,
-}
+use tray::{create_tray_icon, spawn_tray_event_bridge};
+use views::tab_button;
 
 impl LierSyncApp {
     fn new() -> (Self, Task<Message>) {
@@ -318,10 +86,15 @@ impl LierSyncApp {
         let (core_tx, core_rx) = mpsc::channel::<CoreEvent>(128);
         let (ui_tx, ui_rx) = mpsc::channel::<UiUpdate>(128);
 
+        let confirm_incoming_flag = Arc::new(AtomicBool::new(saved_cfg.confirm_incoming_files));
+        let server_options = ServerOptions {
+            confirm_incoming_files: Arc::clone(&confirm_incoming_flag),
+        };
+
         let discovery = DiscoveryService::new();
         let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), DEFAULT_P2P_PORT);
         let bound_port = rt.block_on(async {
-            match start_p2p_server_secure(
+            match start_p2p_server_with_options(
                 bind_addr,
                 identity.clone(),
                 receive_dir.clone(),
@@ -329,6 +102,7 @@ impl LierSyncApp {
                 clipboard_guard.clone(),
                 discovery.clone(),
                 security.clone(),
+                server_options.clone(),
                 core_tx.clone(),
             )
             .await
@@ -336,7 +110,7 @@ impl LierSyncApp {
                 Ok(addr) => addr.port(),
                 Err(_) => {
                     let fallback = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
-                    start_p2p_server_secure(
+                    start_p2p_server_with_options(
                         fallback,
                         identity.clone(),
                         receive_dir.clone(),
@@ -344,6 +118,7 @@ impl LierSyncApp {
                         clipboard_guard.clone(),
                         discovery.clone(),
                         security.clone(),
+                        server_options,
                         core_tx.clone(),
                     )
                     .await
@@ -423,6 +198,11 @@ impl LierSyncApp {
                                 )))
                                 .await;
                         }
+                        EcosystemBridgeEvent::QueueFiles { paths, focus } => {
+                            let _ = ui_tx_bridge
+                                .send(UiUpdate::ExternalFilesQueued { paths, focus })
+                                .await;
+                        }
                     }
                 }
             });
@@ -498,8 +278,19 @@ impl LierSyncApp {
                 .unwrap_or_else(|| format!("127.0.0.1:{DEFAULT_P2P_PORT}"))
         };
 
-        let (win_id, open_task) = window::open(main_window_settings());
         let tray = create_tray_icon(lang);
+        if let Some(ref t) = tray {
+            spawn_tray_event_bridge(t, ui_tx.clone());
+        }
+
+        let start_minimized = std::env::args().any(|a| a == "--minimized") && tray.is_some();
+        let (main_window, open_task) = if start_minimized {
+            (None, Task::none())
+        } else {
+            let (win_id, task) = window::open(main_window_settings());
+            (Some(win_id), task.discard())
+        };
+
         let logo_handle = iced_image::Handle::from_bytes(LOGO_PNG);
         let initial_uri = build_pairing_uri(
             &local_addr_label,
@@ -513,18 +304,20 @@ impl LierSyncApp {
 
         let cli_send_queue: Vec<PathBuf> = std::env::args()
             .skip(1)
-            .filter(|a| a != "--send")
+            .filter(|a| a != "--send" && a != "--minimized")
             .map(PathBuf::from)
             .filter(|p| p.exists())
             .collect();
 
         let mut app = Self {
             rt,
-            main_window: Some(win_id),
+            main_window,
             tray,
             logo_handle,
             qr_handle,
             language: lang,
+            theme_pref: saved_cfg.theme,
+            system_is_dark: true,
             identity,
             security,
             pair_pin_input: String::new(),
@@ -538,18 +331,35 @@ impl LierSyncApp {
             receive_dir,
             tab: ActiveTab::QuickSend,
             peers: Vec::new(),
+            peer_latencies: HashMap::new(),
             selected_peer_idx: None,
             manual_addr: default_manual.clone(),
             ping_status: tr(lang, "Не проверялось", "Not checked").to_string(),
             send_queue: cli_send_queue,
+            drag_hovering: false,
             transfer_history: saved_cfg.transfer_history,
+            history_search: String::new(),
+            history_filter: HistoryFilter::All,
             send_progress: 0.0,
+            file_progress: 0.0,
             send_status: tr(
                 lang,
                 "Перетащите файлы или выберите их кнопками",
                 "Drag & drop files here or pick them below",
             )
             .to_string(),
+            transfer_active: false,
+            transfer_started_at: None,
+            transfer_speed_bps: 0.0,
+            transfer_eta_secs: None,
+            active_transfer_control: None,
+            confirm_incoming_files: saved_cfg.confirm_incoming_files,
+            confirm_incoming_flag,
+            pending_incoming: Vec::new(),
+            minimize_to_tray_on_close: saved_cfg.minimize_to_tray_on_close,
+            notify_on_receive: saved_cfg.notify_on_receive,
+            autostart: saved_cfg.autostart,
+            sendto_installed: is_windows_sendto_installed(),
             shared_folders: Vec::new(),
             new_folder_id: "default".to_string(),
             new_folder_remote: default_manual,
@@ -559,6 +369,7 @@ impl LierSyncApp {
             auto_clipboard_flag,
             clipboard_targets,
             clipboard_guard,
+            clipboard_preview: LocalClipboardPreview::default(),
             channel_policy: saved_cfg.channel_policy,
             relay_endpoint: saved_cfg.relay_endpoint,
             channels,
@@ -571,9 +382,12 @@ impl LierSyncApp {
                     "LierSync ready. My address"
                 )
             )],
-            ui_rx: Arc::new(Mutex::new(ui_rx)),
+            logs_open: false,
+            toasts: Vec::new(),
+            next_toast_id: 1,
+            ui_rx_handle: ReceiverHandle(1, Arc::new(tokio::sync::Mutex::new(ui_rx))),
             ui_tx,
-            core_rx: Arc::new(Mutex::new(core_rx)),
+            core_rx_handle: ReceiverHandle(2, Arc::new(tokio::sync::Mutex::new(core_rx))),
         };
 
         for f in saved_cfg.shared_folders {
@@ -581,44 +395,46 @@ impl LierSyncApp {
             app.mount_shared_folder(f.id, dir, f.remote_addr, f.auto_sync, f.direction, false);
         }
         app.sync_clipboard_targets();
+        app.refresh_clipboard_preview();
         if need_pin_save {
             app.save_config();
         }
 
-        (app, open_task.discard())
+        let sys_theme_task = iced::system::theme().map(Message::SystemThemeChanged);
+        (app, Task::batch([open_task, sys_theme_task]))
     }
 
     fn title(&self, _window: window::Id) -> String {
-        format!("LierSync — {}", self.local_addr_label)
+        format!("LierSync v1.3 — {}", self.local_addr_label)
     }
 
     fn theme(&self, _window: window::Id) -> Theme {
-        Theme::custom(
-            "LierSync".to_string(),
-            Palette {
-                background: BG_BASE,
-                text: TEXT_MAIN,
-                primary: ACCENT_TEAL,
-                success: ACCENT_TEAL,
-                warning: Color::from_rgb(0.92, 0.68, 0.22),
-                danger: ACCENT_RED,
-            },
-        )
+        build_iced_theme(self.theme_pref, self.system_is_dark)
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        let ticks = time::every(Duration::from_millis(250)).map(|_| Message::Tick);
+        let core_sub = Subscription::run_with(self.core_rx_handle.clone(), core_event_stream)
+            .map(Message::CoreEventReceived);
+        let ui_sub = Subscription::run_with(self.ui_rx_handle.clone(), ui_update_stream)
+            .map(Message::UiUpdateReceived);
         let closes = window::close_requests().map(Message::WindowCloseRequested);
-        let drops = event::listen_with(|ev, _status, _id| match ev {
+        let sys_themes = iced::system::theme_changes().map(Message::SystemThemeChanged);
+        let events = event::listen_with(|ev, _status, _id| match ev {
+            iced::Event::Window(window::Event::FileHovered(_)) => Some(Message::FilesHovered),
+            iced::Event::Window(window::Event::FilesHoveredLeft) => Some(Message::FilesHoveredLeft),
             iced::Event::Window(window::Event::FileDropped(path)) => {
                 Some(Message::FileDropped(path))
             }
+            iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, modifiers, .. }) => {
+                Some(Message::KeyPressed(key, modifiers))
+            }
             _ => None,
         });
-        Subscription::batch([ticks, closes, drops])
+
+        Subscription::batch([core_sub, ui_sub, closes, sys_themes, events])
     }
 
-    fn target_addr(&self) -> Option<SocketAddr> {
+    pub fn target_addr(&self) -> Option<SocketAddr> {
         if let Some(idx) = self.selected_peer_idx {
             if let Some(peer) = self.peers.get(idx) {
                 return Some(peer.addr);
@@ -627,7 +443,7 @@ impl LierSyncApp {
         self.manual_addr.trim().parse::<SocketAddr>().ok()
     }
 
-    fn active_recipient_label(&self) -> String {
+    pub fn active_recipient_label(&self) -> String {
         if let Some(idx) = self.selected_peer_idx {
             if let Some(peer) = self.peers.get(idx) {
                 return format!("{} ({})", peer.device_name, peer.addr);
@@ -652,6 +468,52 @@ impl LierSyncApp {
         }
     }
 
+    fn refresh_clipboard_preview(&mut self) {
+        if let Ok(txt) = get_clipboard_text() {
+            if !txt.trim().is_empty() {
+                let preview = if txt.chars().count() > 280 {
+                    let s: String = txt.chars().take(277).collect();
+                    format!("{s}...")
+                } else {
+                    txt
+                };
+                self.clipboard_preview = LocalClipboardPreview {
+                    text_preview: Some(preview),
+                    image_handle: None,
+                    image_dims: None,
+                };
+                return;
+            }
+        }
+        if let Ok((w, h, png)) = get_clipboard_image_png() {
+            self.clipboard_preview = LocalClipboardPreview {
+                text_preview: None,
+                image_handle: Some(iced_image::Handle::from_bytes(png)),
+                image_dims: Some((w, h)),
+            };
+            return;
+        }
+        self.clipboard_preview = LocalClipboardPreview::default();
+    }
+
+    fn push_toast(&mut self, message: impl Into<String>, kind: ToastKind) {
+        let id = self.next_toast_id;
+        self.next_toast_id = self.next_toast_id.wrapping_add(1);
+        self.toasts.push(ToastItem {
+            id,
+            message: message.into(),
+            kind,
+        });
+        if self.toasts.len() > 4 {
+            self.toasts.remove(0);
+        }
+        let ui_tx = self.ui_tx.clone();
+        self.rt.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(3500)).await;
+            let _ = ui_tx.send(UiUpdate::ToastExpire(id)).await;
+        });
+    }
+
     fn save_config(&self) {
         let sec = self.security.snapshot();
         let cfg = AppConfig {
@@ -672,10 +534,15 @@ impl LierSyncApp {
                 .collect(),
             transfer_history: self.transfer_history.iter().take(60).cloned().collect(),
             language: self.language,
+            theme: self.theme_pref,
             encrypt_transport: sec.encrypt_transport,
             whitelist_only: sec.whitelist_only,
             pairing_pin: sec.pairing_pin,
             trusted_peers: sec.trusted_peers,
+            minimize_to_tray_on_close: self.minimize_to_tray_on_close,
+            confirm_incoming_files: self.confirm_incoming_files,
+            notify_on_receive: self.notify_on_receive,
+            autostart: self.autostart,
         };
         let _ = cfg.save_to(&AppConfig::default_path());
     }
@@ -718,12 +585,13 @@ impl LierSyncApp {
                 if auto_clone.load(Ordering::Relaxed) {
                     if let Ok(addr) = remote_str.trim().parse::<SocketAddr>() {
                         let d_mode = *dir_flag_clone.lock().unwrap();
-                        if let Ok(chunks) = sync_folder_by_direction(
+                        if let Ok(chunks) = sync_folder_with_policy(
                             addr,
                             &identity_clone,
                             &fid_clone,
                             &dir_clone,
                             d_mode,
+                            ConflictResolutionPolicy::KeepBothCopy,
                         )
                         .await
                         {
@@ -749,6 +617,7 @@ impl LierSyncApp {
             auto_sync: auto_flag,
             direction,
             last_preview: None,
+            conflict_policy: ConflictResolutionPolicy::KeepBothCopy,
         });
         if persist {
             self.save_config();
@@ -764,205 +633,350 @@ impl LierSyncApp {
         }
     }
 
-    fn drain_async_events(&mut self) {
-        let mut core_events = Vec::new();
-        if let Ok(mut rx) = self.core_rx.lock() {
-            while let Ok(ev) = rx.try_recv() {
-                core_events.push(ev);
-            }
-        }
-        for ev in core_events {
-            match ev {
-                CoreEvent::IncomingFile {
-                    from_peer,
-                    file_name,
-                    saved_path,
-                    bytes,
-                    ..
-                } => {
-                    self.transfer_history.insert(
-                        0,
-                        TransferRecord {
-                            file_name: file_name.clone(),
-                            peer: from_peer.clone(),
-                            path: saved_path.display().to_string(),
-                            content_uri: None,
-                            bytes,
-                            time: Local::now().format("%H:%M:%S").to_string(),
-                            direction: TransferDirection::Received,
-                        },
-                    );
-                    if self.transfer_history.len() > 60 {
-                        self.transfer_history.truncate(60);
-                    }
-                    self.save_config();
-                    self.push_log(format!(
-                        "{} '{file_name}' ({bytes} {}) <- {from_peer} -> {}",
-                        tr(self.language, "Получен файл", "Received file"),
-                        tr(self.language, "Б", "B"),
-                        saved_path.display()
-                    ));
-                }
-                CoreEvent::ClipboardReceived {
-                    from_peer, preview, ..
-                } => {
-                    self.push_log(format!(
-                        "{} {from_peer}: {preview}",
-                        tr(self.language, "Буфер от", "Clipboard from")
-                    ));
-                }
-                CoreEvent::ClipboardImageReceived {
-                    from_peer,
-                    width,
-                    height,
-                    ..
-                } => {
-                    self.push_log(format!(
-                        "{} {from_peer}: [{} {width}x{height}]",
-                        tr(
-                            self.language,
-                            "Картинка в буфере от",
-                            "Clipboard image from"
+    fn handle_core_event(&mut self, ev: CoreEvent) {
+        match ev {
+            CoreEvent::IncomingTransferRequest {
+                transfer_id,
+                from_peer,
+                file_name,
+                rel_path,
+                file_size,
+                responder,
+            } => {
+                self.pending_incoming.push(PendingIncomingOffer {
+                    transfer_id,
+                    from_peer: from_peer.clone(),
+                    file_name: file_name.clone(),
+                    rel_path,
+                    file_size,
+                    responder,
+                });
+                if self.notify_on_receive && self.main_window.is_none() {
+                    send_os_notification(
+                        "LierSync",
+                        &format!(
+                            "{}: {file_name} ({from_peer})",
+                            tr(self.language, "Входящий файл", "Incoming file")
                         ),
-                        tr(self.language, "Изображение", "Image")
-                    ));
-                }
-                CoreEvent::SyncActivity { folder_id, message } => {
-                    self.push_log(format!("[{folder_id}] {message}"));
-                }
-                CoreEvent::PeerPaired(peer) => {
-                    self.save_config();
-                    self.push_log(format!(
-                        "{}: {} ({})",
-                        tr(self.language, "Сопряжено устройство", "Device paired"),
-                        peer.device_name,
-                        peer.fingerprint
-                    ));
-                }
-                CoreEvent::Error(e) => {
-                    self.push_log(format!("{}: {e}", tr(self.language, "Ошибка", "Error")));
+                    );
                 }
             }
-        }
-
-        let mut updates = Vec::new();
-        if let Ok(mut rx) = self.ui_rx.lock() {
-            while let Ok(upd) = rx.try_recv() {
-                updates.push(upd);
+            CoreEvent::IncomingFile {
+                from_peer,
+                file_name,
+                saved_path,
+                bytes,
+                ..
+            } => {
+                self.transfer_history.insert(
+                    0,
+                    TransferRecord {
+                        file_name: file_name.clone(),
+                        peer: from_peer.clone(),
+                        path: saved_path.display().to_string(),
+                        content_uri: None,
+                        bytes,
+                        time: Local::now().format("%H:%M:%S").to_string(),
+                        direction: TransferDirection::Received,
+                    },
+                );
+                if self.transfer_history.len() > 60 {
+                    self.transfer_history.truncate(60);
+                }
+                self.save_config();
+                let msg = format!(
+                    "{} '{file_name}' ({}) <- {from_peer}",
+                    tr(self.language, "Получен файл", "Received file"),
+                    format_bytes(bytes, self.language)
+                );
+                self.push_log(format!("{msg} -> {}", saved_path.display()));
+                self.push_toast(msg.clone(), ToastKind::Success);
+                if self.notify_on_receive && self.main_window.is_none() {
+                    send_os_notification("LierSync", &msg);
+                }
             }
-        }
-
-        for upd in updates {
-            match upd {
-                UiUpdate::Peers(list) => {
-                    self.peers = list;
-                    self.sync_clipboard_targets();
-                }
-                UiUpdate::QuickSendProgress(p, msg) => {
-                    self.send_progress = p;
-                    self.send_status = msg;
-                }
-                UiUpdate::QuickSendFinished(msg) => {
-                    self.send_progress = 1.0;
-                    self.send_status = msg.clone();
-                    self.push_log(msg);
-                }
-                UiUpdate::SentFilesRecorded(records) => {
-                    for rec in records.into_iter().rev() {
-                        self.transfer_history.insert(0, rec);
-                    }
-                    if self.transfer_history.len() > 60 {
-                        self.transfer_history.truncate(60);
-                    }
-                    self.save_config();
-                }
-                UiUpdate::Log(msg) => self.push_log(msg),
-                UiUpdate::FolderStatus(id, status) => {
-                    if let Some(f) = self.shared_folders.iter_mut().find(|f| f.id == id) {
-                        f.status = status;
-                    }
-                }
-                UiUpdate::FolderChanged(ev) => {
-                    let summary = ev.format_alert(self.language);
-                    if let Some(f) = self
-                        .shared_folders
-                        .iter_mut()
-                        .find(|f| f.id == ev.folder_id)
-                    {
-                        f.status =
-                            format!("{}: {summary}", tr(self.language, "Изменено", "Changed"));
-                    }
-                    self.push_log(format!(
-                        "[{}] {}: {summary}",
-                        ev.folder_id,
-                        tr(
-                            self.language,
-                            "Обнаружены изменения",
-                            "Folder changes detected"
-                        )
-                    ));
-                }
-                UiUpdate::FolderPreview(id, preview) => {
-                    if let Some(f) = self.shared_folders.iter_mut().find(|f| f.id == id) {
-                        f.last_preview = Some(preview);
-                    }
-                }
-                UiUpdate::PingResult(msg) => {
-                    self.ping_status = msg.clone();
-                    self.push_log(msg);
-                }
-                UiUpdate::PairFinished(msg) => {
-                    self.pair_status = msg.clone();
-                    self.push_log(msg);
-                    self.save_config();
-                }
-                UiUpdate::EcosystemApps(list) => {
-                    self.ecosystem_apps = list;
-                }
+            CoreEvent::ClipboardReceived {
+                from_peer, preview, ..
+            } => {
+                self.push_log(format!(
+                    "{} {from_peer}: {preview}",
+                    tr(self.language, "Буфер от", "Clipboard from")
+                ));
+                self.refresh_clipboard_preview();
+            }
+            CoreEvent::ClipboardImageReceived {
+                from_peer,
+                width,
+                height,
+                ..
+            } => {
+                self.push_log(format!(
+                    "{} {from_peer}: [{} {width}x{height}]",
+                    tr(
+                        self.language,
+                        "Картинка в буфере от",
+                        "Clipboard image from"
+                    ),
+                    tr(self.language, "Изображение", "Image")
+                ));
+                self.refresh_clipboard_preview();
+            }
+            CoreEvent::SyncActivity { folder_id, message } => {
+                self.push_log(format!("[{folder_id}] {message}"));
+            }
+            CoreEvent::PeerPaired(peer) => {
+                self.save_config();
+                let msg = format!(
+                    "{}: {} ({})",
+                    tr(self.language, "Сопряжено устройство", "Device paired"),
+                    peer.device_name,
+                    peer.fingerprint
+                );
+                self.push_log(msg.clone());
+                self.push_toast(msg, ToastKind::Success);
+            }
+            CoreEvent::Error(e) => {
+                let msg = format!("{}: {e}", tr(self.language, "Ошибка", "Error"));
+                self.push_log(msg.clone());
+                self.push_toast(msg, ToastKind::Error);
             }
         }
     }
 
+    fn handle_ui_update(&mut self, upd: UiUpdate) -> Task<Message> {
+        match upd {
+            UiUpdate::Peers(list) => {
+                self.peers = list;
+                self.sync_clipboard_targets();
+            }
+            UiUpdate::QuickSendProgress(prog) => {
+                let l = self.language;
+                self.send_progress = if prog.total_bytes > 0 {
+                    prog.total_sent_bytes as f32 / prog.total_bytes as f32
+                } else {
+                    1.0
+                };
+                self.file_progress = if prog.file_total_bytes > 0 {
+                    prog.file_sent_bytes as f32 / prog.file_total_bytes as f32
+                } else {
+                    1.0
+                };
+                if let Some(started) = self.transfer_started_at {
+                    let secs = started.elapsed().as_secs_f64();
+                    if secs > 0.15 && prog.total_sent_bytes > 0 {
+                        let bps = prog.total_sent_bytes as f64 / secs;
+                        self.transfer_speed_bps = bps;
+                        let remaining = prog.total_bytes.saturating_sub(prog.total_sent_bytes);
+                        self.transfer_eta_secs = if bps > 1.0 {
+                            Some((remaining as f64 / bps).ceil() as u64)
+                        } else {
+                            None
+                        };
+                    }
+                }
+                self.send_status = format!(
+                    "[{}/{}] {} ({}/{})",
+                    prog.file_index,
+                    prog.total_files,
+                    prog.rel_path,
+                    format_bytes(prog.total_sent_bytes, l),
+                    format_bytes(prog.total_bytes, l),
+                );
+            }
+            UiUpdate::QuickSendFinished {
+                message,
+                ok,
+                cancelled,
+            } => {
+                self.transfer_active = false;
+                self.active_transfer_control = None;
+                self.transfer_started_at = None;
+                self.transfer_speed_bps = 0.0;
+                self.transfer_eta_secs = None;
+                self.send_progress = if ok { 1.0 } else { 0.0 };
+                self.file_progress = if ok { 1.0 } else { 0.0 };
+                self.send_status = message.clone();
+                self.push_log(message.clone());
+                let kind = if ok {
+                    ToastKind::Success
+                } else if cancelled {
+                    ToastKind::Warning
+                } else {
+                    ToastKind::Error
+                };
+                self.push_toast(message, kind);
+            }
+            UiUpdate::SentFilesRecorded(records) => {
+                for rec in records.into_iter().rev() {
+                    self.transfer_history.insert(0, rec);
+                }
+                if self.transfer_history.len() > 60 {
+                    self.transfer_history.truncate(60);
+                }
+                self.save_config();
+            }
+            UiUpdate::Log(msg) => self.push_log(msg),
+            UiUpdate::FolderStatus(id, status) => {
+                if let Some(f) = self.shared_folders.iter_mut().find(|f| f.id == id) {
+                    f.status = status;
+                }
+            }
+            UiUpdate::FolderChanged(ev) => {
+                let summary = ev.format_alert(self.language);
+                if let Some(f) = self
+                    .shared_folders
+                    .iter_mut()
+                    .find(|f| f.id == ev.folder_id)
+                {
+                    f.status = format!("{}: {summary}", tr(self.language, "Изменено", "Changed"));
+                }
+                self.push_log(format!(
+                    "[{}] {}: {summary}",
+                    ev.folder_id,
+                    tr(
+                        self.language,
+                        "Обнаружены изменения",
+                        "Folder changes detected"
+                    )
+                ));
+            }
+            UiUpdate::FolderPreview(id, preview) => {
+                if let Some(f) = self.shared_folders.iter_mut().find(|f| f.id == id) {
+                    f.last_preview = Some(preview);
+                }
+            }
+            UiUpdate::PingResult {
+                addr,
+                latency_ms,
+                message,
+            } => {
+                if let Some(ms) = latency_ms {
+                    self.peer_latencies.insert(addr, ms);
+                }
+                self.ping_status = message.clone();
+                self.push_log(message.clone());
+                self.push_toast(
+                    message,
+                    if latency_ms.is_some() {
+                        ToastKind::Success
+                    } else {
+                        ToastKind::Error
+                    },
+                );
+            }
+            UiUpdate::PairFinished { message, ok } => {
+                self.pair_status = message.clone();
+                self.push_log(message.clone());
+                self.push_toast(
+                    message,
+                    if ok {
+                        ToastKind::Success
+                    } else {
+                        ToastKind::Error
+                    },
+                );
+                self.save_config();
+            }
+            UiUpdate::EcosystemApps(list) => {
+                self.ecosystem_apps = list;
+            }
+            UiUpdate::ExternalFilesQueued { paths, focus } => {
+                let mut added = 0usize;
+                for p in paths {
+                    if !self.send_queue.contains(&p) {
+                        self.send_queue.push(p);
+                        added += 1;
+                    }
+                }
+                self.tab = ActiveTab::QuickSend;
+                if added > 0 {
+                    let msg = format!(
+                        "{}: {added}",
+                        tr(
+                            self.language,
+                            "Добавлено через меню «Отправить»",
+                            "Added via Explorer SendTo"
+                        )
+                    );
+                    self.push_log(msg.clone());
+                    self.push_toast(msg, ToastKind::Success);
+                }
+                if focus {
+                    return Task::done(Message::ShowOrFocusWindow);
+                }
+            }
+            UiUpdate::ToastExpire(id) => {
+                self.toasts.retain(|t| t.id != id);
+            }
+            UiUpdate::TrayOpenWindow => return Task::done(Message::ShowOrFocusWindow),
+            UiUpdate::TrayPushClipboard => return Task::done(Message::SendClipboardNow),
+            UiUpdate::TrayPullClipboard => return Task::done(Message::PullClipboardNow),
+            UiUpdate::TrayOpenDownloads => return Task::done(Message::OpenDownloadsFolder),
+            UiUpdate::TrayExit => return Task::done(Message::ExitApp),
+        }
+        Task::none()
+    }
+
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
-            Message::Tick => {
-                self.drain_async_events();
-                let mut tasks = Vec::new();
-                while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
-                    match ev {
-                        TrayIconEvent::Click {
-                            button: MouseButton::Left,
-                            button_state: MouseButtonState::Up,
-                            ..
-                        }
-                        | TrayIconEvent::DoubleClick {
-                            button: MouseButton::Left,
-                            ..
-                        } => {
-                            tasks.push(Task::done(Message::ShowOrFocusWindow));
+            Message::CoreEventReceived(ev) => {
+                self.handle_core_event(ev);
+                Task::none()
+            }
+            Message::UiUpdateReceived(upd) => self.handle_ui_update(upd),
+            Message::SystemThemeChanged(mode) => {
+                self.system_is_dark = !matches!(mode, iced::theme::Mode::Light);
+                Task::none()
+            }
+            Message::KeyPressed(key, modifiers) => {
+                if matches!(key, Key::Named(key::Named::Escape)) {
+                    self.drag_hovering = false;
+                    self.toasts.clear();
+                    return Task::none();
+                }
+                if modifiers.command() {
+                    match key {
+                        Key::Character(ref c) => match c.as_str() {
+                            "1" => return Task::done(Message::SelectTab(ActiveTab::QuickSend)),
+                            "2" => return Task::done(Message::SelectTab(ActiveTab::SyncFolders)),
+                            "3" => return Task::done(Message::SelectTab(ActiveTab::Clipboard)),
+                            "4" => return Task::done(Message::SelectTab(ActiveTab::Channels)),
+                            "5" => return Task::done(Message::SelectTab(ActiveTab::Settings)),
+                            "6" => return Task::done(Message::SelectTab(ActiveTab::About)),
+                            "v" | "V" => {
+                                if let Ok(txt) = get_clipboard_text() {
+                                    let trimmed = txt.trim().trim_matches('"');
+                                    let p = PathBuf::from(trimmed);
+                                    if p.exists() && !self.send_queue.contains(&p) {
+                                        self.send_queue.push(p);
+                                        self.push_toast(
+                                            tr(
+                                                self.language,
+                                                "Путь из буфера добавлен в очередь",
+                                                "Clipboard path added to queue",
+                                            ),
+                                            ToastKind::Info,
+                                        );
+                                    }
+                                }
+                            }
+                            _ => {}
+                        },
+                        Key::Named(key::Named::Enter) => {
+                            if !self.send_queue.is_empty()
+                                && self.target_addr().is_some()
+                                && !self.transfer_active
+                            {
+                                return Task::done(Message::SendBatch);
+                            }
                         }
                         _ => {}
                     }
                 }
-                while let Ok(ev) = MenuEvent::receiver().try_recv() {
-                    if let Some(tray) = &self.tray {
-                        if ev.id == tray.id_open {
-                            tasks.push(Task::done(Message::ShowOrFocusWindow));
-                        } else if ev.id == tray.id_push_clip {
-                            tasks.push(Task::done(Message::SendClipboardNow));
-                        } else if ev.id == tray.id_pull_clip {
-                            tasks.push(Task::done(Message::PullClipboardNow));
-                        } else if ev.id == tray.id_open_downloads {
-                            tasks.push(Task::done(Message::OpenDownloadsFolder));
-                        } else if ev.id == tray.id_exit {
-                            tasks.push(Task::done(Message::ExitApp));
-                        }
-                    }
-                }
-                Task::batch(tasks)
+                Task::none()
             }
             Message::WindowCloseRequested(id) => {
-                if self.tray.is_some() {
+                if self.minimize_to_tray_on_close && self.tray.is_some() {
                     if self.main_window == Some(id) {
                         self.main_window = None;
                     }
@@ -997,6 +1011,8 @@ impl LierSyncApp {
                         let apps = probe_ecosystem_apps(bridge_port).await;
                         let _ = ui_tx.send(UiUpdate::EcosystemApps(apps)).await;
                     });
+                } else if matches!(tab, ActiveTab::Clipboard) {
+                    self.refresh_clipboard_preview();
                 }
                 Task::none()
             }
@@ -1022,15 +1038,23 @@ impl LierSyncApp {
                     .clipboard_guard
                     .should_emit_local(&self.local_addr_label);
                 match set_clipboard_text(&self.local_addr_label) {
-                    Ok(()) => self.push_log(format!(
-                        "{}: {}",
-                        tr(self.language, "Адрес скопирован", "Address copied"),
-                        self.local_addr_label
-                    )),
-                    Err(e) => self.push_log(format!(
-                        "{}: {e}",
-                        tr(self.language, "Не удалось скопировать", "Copy failed")
-                    )),
+                    Ok(()) => {
+                        let msg = format!(
+                            "{}: {}",
+                            tr(self.language, "Адрес скопирован", "Address copied"),
+                            self.local_addr_label
+                        );
+                        self.push_log(msg.clone());
+                        self.push_toast(msg, ToastKind::Success);
+                    }
+                    Err(e) => {
+                        let msg = format!(
+                            "{}: {e}",
+                            tr(self.language, "Не удалось скопировать", "Copy failed")
+                        );
+                        self.push_log(msg.clone());
+                        self.push_toast(msg, ToastKind::Error);
+                    }
                 }
                 Task::none()
             }
@@ -1041,17 +1065,26 @@ impl LierSyncApp {
                     let id = self.identity.clone();
                     let ui_tx = self.ui_tx.clone();
                     self.rt.spawn(async move {
-                        let msg = match ping_peer(addr, &id).await {
-                            Ok((name, os, ms)) => format!(
-                                "{}: {name} ({os}) · {ms} {}",
-                                tr(l, "Связь OK", "Link OK"),
-                                tr(l, "мс", "ms")
-                            ),
-                            Err(e) => {
-                                format!("{} {addr}: {e}", tr(l, "Нет связи с", "Unreachable"))
-                            }
+                        let upd = match ping_peer(addr, &id).await {
+                            Ok((name, os, ms)) => UiUpdate::PingResult {
+                                addr,
+                                latency_ms: Some(ms),
+                                message: format!(
+                                    "{}: {name} ({os}) · {ms} {}",
+                                    tr(l, "Связь OK", "Link OK"),
+                                    tr(l, "мс", "ms")
+                                ),
+                            },
+                            Err(e) => UiUpdate::PingResult {
+                                addr,
+                                latency_ms: None,
+                                message: format!(
+                                    "{} {addr}: {e}",
+                                    tr(l, "Нет связи с", "Unreachable")
+                                ),
+                            },
                         };
-                        let _ = ui_tx.send(UiUpdate::PingResult(msg)).await;
+                        let _ = ui_tx.send(upd).await;
                     });
                 } else {
                     self.ping_status =
@@ -1089,18 +1122,29 @@ impl LierSyncApp {
                     }
                 }
                 if added > 0 {
-                    self.push_log(format!(
+                    let msg = format!(
                         "{}: {added}",
                         tr(
                             self.language,
                             "В очередь добавлено объектов",
                             "Queued items"
                         )
-                    ));
+                    );
+                    self.push_log(msg.clone());
+                    self.push_toast(msg, ToastKind::Info);
                 }
                 Task::none()
             }
+            Message::FilesHovered => {
+                self.drag_hovering = true;
+                Task::none()
+            }
+            Message::FilesHoveredLeft => {
+                self.drag_hovering = false;
+                Task::none()
+            }
             Message::FileDropped(path) => {
+                self.drag_hovering = false;
                 if !self.send_queue.contains(&path) {
                     self.send_queue.push(path);
                     self.push_log(tr(
@@ -1126,35 +1170,60 @@ impl LierSyncApp {
                 self.save_config();
                 Task::none()
             }
+            Message::HistorySearchChanged(q) => {
+                self.history_search = q;
+                Task::none()
+            }
+            Message::HistoryFilterChanged(f) => {
+                self.history_filter = f;
+                Task::none()
+            }
+            Message::RetryTransfer(path) => {
+                if path.exists() && !self.send_queue.contains(&path) {
+                    self.send_queue.push(path);
+                    self.push_toast(
+                        tr(
+                            self.language,
+                            "Файл добавлен в очередь отправки",
+                            "File added to send queue",
+                        ),
+                        ToastKind::Info,
+                    );
+                }
+                Task::none()
+            }
             Message::SendBatch => {
                 let l = self.language;
+                if self.transfer_active {
+                    return Task::none();
+                }
                 if let Some(addr) = self.target_addr() {
                     if !self.send_queue.is_empty() {
                         let paths = self.send_queue.clone();
                         let id = self.identity.clone();
                         let ui_tx = self.ui_tx.clone();
+                        let control = TransferControl::new();
+                        let control_clone = control.clone();
+                        self.transfer_active = true;
+                        self.transfer_started_at = Some(Instant::now());
+                        self.transfer_speed_bps = 0.0;
+                        self.transfer_eta_secs = None;
+                        self.active_transfer_control = Some(control);
                         self.send_progress = 0.0;
+                        self.file_progress = 0.0;
                         self.send_status = format!(
                             "{} {} -> {addr}...",
                             tr(l, "Отправка", "Sending"),
                             paths.len()
                         );
                         self.rt.spawn(async move {
-                            let unit_b = tr(l, "Б", "B");
-                            let res = send_quick_batch(
+                            let res = send_quick_batch_controlled(
                                 addr,
                                 &id,
                                 &paths,
-                                |idx, total_files, sent, total_bytes, name| {
-                                    let p = if total_bytes > 0 {
-                                        sent as f32 / total_bytes as f32
-                                    } else {
-                                        1.0
-                                    };
-                                    let _ = ui_tx.try_send(UiUpdate::QuickSendProgress(
-                                        p,
-                                        format!("[{idx}/{total_files}] {name} ({sent}/{total_bytes} {unit_b})"),
-                                    ));
+                                &control_clone,
+                                |prog| {
+                                    let _ = ui_tx.try_send(UiUpdate::QuickSendProgress(prog));
                                 },
                             )
                             .await;
@@ -1172,30 +1241,104 @@ impl LierSyncApp {
                                             peer: addr.to_string(),
                                             path: p.display().to_string(),
                                             content_uri: None,
-                                            bytes: std::fs::metadata(p).map(|m| m.len()).unwrap_or(0),
+                                            bytes: std::fs::metadata(p)
+                                                .map(|m| m.len())
+                                                .unwrap_or(0),
                                             time: now.clone(),
                                             direction: TransferDirection::Sent,
                                         })
                                         .collect();
-                                    let _ = ui_tx.send(UiUpdate::SentFilesRecorded(sent_recs)).await;
+                                    let _ =
+                                        ui_tx.send(UiUpdate::SentFilesRecorded(sent_recs)).await;
                                     let _ = ui_tx
-                                        .send(UiUpdate::QuickSendFinished(format!(
-                                            "{}: {count} -> {addr}",
-                                            tr(l, "Отправлено файлов", "Sent files")
-                                        )))
+                                        .send(UiUpdate::QuickSendFinished {
+                                            message: format!(
+                                                "{}: {count} -> {addr}",
+                                                tr(l, "Отправлено файлов", "Sent files")
+                                            ),
+                                            ok: true,
+                                            cancelled: false,
+                                        })
+                                        .await;
+                                }
+                                Err(lier_sync_core::LierError::Cancelled) => {
+                                    let _ = ui_tx
+                                        .send(UiUpdate::QuickSendFinished {
+                                            message: tr(
+                                                l,
+                                                "Отправка отменена пользователем",
+                                                "Transfer cancelled by user",
+                                            )
+                                            .to_string(),
+                                            ok: false,
+                                            cancelled: true,
+                                        })
                                         .await;
                                 }
                                 Err(e) => {
                                     let _ = ui_tx
-                                        .send(UiUpdate::QuickSendFinished(format!(
-                                            "{}: {e}",
-                                            tr(l, "Ошибка", "Error")
-                                        )))
+                                        .send(UiUpdate::QuickSendFinished {
+                                            message: format!("{}: {e}", tr(l, "Ошибка", "Error")),
+                                            ok: false,
+                                            cancelled: false,
+                                        })
                                         .await;
                                 }
                             }
                         });
                     }
+                }
+                Task::none()
+            }
+            Message::TogglePauseTransfer => {
+                if let Some(ctrl) = &self.active_transfer_control {
+                    if ctrl.is_paused() {
+                        ctrl.resume();
+                        self.send_status =
+                            tr(self.language, "Возобновлено...", "Resuming...").into();
+                    } else {
+                        ctrl.pause();
+                        self.send_status = tr(self.language, "На паузе", "Paused").into();
+                    }
+                }
+                Task::none()
+            }
+            Message::CancelTransfer => {
+                if let Some(ctrl) = &self.active_transfer_control {
+                    ctrl.cancel();
+                }
+                Task::none()
+            }
+            Message::RespondIncomingTransfer(tid, accepted) => {
+                if let Some(pos) = self
+                    .pending_incoming
+                    .iter()
+                    .position(|o| o.transfer_id == tid)
+                {
+                    let offer = self.pending_incoming.remove(pos);
+                    if let Ok(mut guard) = offer.responder.lock() {
+                        if let Some(tx) = guard.take() {
+                            let _ = tx.send(accepted);
+                        }
+                    }
+                    self.push_log(format!(
+                        "{}: {} ({})",
+                        if accepted {
+                            tr(
+                                self.language,
+                                "Принят входящий файл",
+                                "Accepted incoming file",
+                            )
+                        } else {
+                            tr(
+                                self.language,
+                                "Отклонён входящий файл",
+                                "Rejected incoming file",
+                            )
+                        },
+                        offer.file_name,
+                        offer.from_peer
+                    ));
                 }
                 Task::none()
             }
@@ -1242,6 +1385,30 @@ impl LierSyncApp {
                     folder.status = folder_status_label(auto_on, dir_mode, lang);
                 }
                 self.save_config();
+                Task::none()
+            }
+            Message::ChangeFolderConflictPolicy(idx, policy) => {
+                if let Some(folder) = self.shared_folders.get_mut(idx) {
+                    folder.conflict_policy = policy;
+                }
+                Task::none()
+            }
+            Message::OpenOrCreateIgnoreFile(idx) => {
+                if let Some(folder) = self.shared_folders.get(idx) {
+                    let ignore_path = folder.path.join(IGNORE_FILE_NAME);
+                    if !ignore_path.exists() {
+                        let _ = std::fs::write(&ignore_path, IgnoreRules::default_template());
+                        self.push_toast(
+                            format!(
+                                "{}: {}",
+                                tr(self.language, "Создан", "Created"),
+                                ignore_path.display()
+                            ),
+                            ToastKind::Success,
+                        );
+                    }
+                    open_in_os(&ignore_path);
+                }
                 Task::none()
             }
             Message::RemoveFolder(idx) => {
@@ -1302,6 +1469,7 @@ impl LierSyncApp {
                         let fid = folder.id.clone();
                         let dir = folder.path.clone();
                         let dir_mode = folder.direction;
+                        let policy = folder.conflict_policy;
                         let id = self.identity.clone();
                         let ui_tx = self.ui_tx.clone();
                         self.rt.spawn(async move {
@@ -1311,7 +1479,9 @@ impl LierSyncApp {
                                     tr(l, "Синхронизация...", "Syncing...").into(),
                                 ))
                                 .await;
-                            match sync_folder_by_direction(addr, &id, &fid, &dir, dir_mode).await {
+                            match sync_folder_with_policy(addr, &id, &fid, &dir, dir_mode, policy)
+                                .await
+                            {
                                 Ok(chunks) => {
                                     let _ = ui_tx
                                         .send(UiUpdate::FolderStatus(
@@ -1368,6 +1538,7 @@ impl LierSyncApp {
             }
             Message::SendClipboardNow => {
                 let l = self.language;
+                self.refresh_clipboard_preview();
                 if let Some(addr) = self.target_addr() {
                     if let Some(text) = get_clipboard_text().ok().filter(|t| !t.is_empty()) {
                         let id = self.identity.clone();
@@ -1385,10 +1556,10 @@ impl LierSyncApp {
                                     .await;
                             }
                         });
-                        self.push_log(format!(
-                            "{} -> {addr}",
-                            tr(l, "Буфер отправлен", "Clipboard sent")
-                        ));
+                        let msg =
+                            format!("{} -> {addr}", tr(l, "Буфер отправлен", "Clipboard sent"));
+                        self.push_log(msg.clone());
+                        self.push_toast(msg, ToastKind::Success);
                     } else if let Ok((w, h, png)) = get_clipboard_image_png() {
                         let id = self.identity.clone();
                         let guard = self.clipboard_guard.clone();
@@ -1405,23 +1576,29 @@ impl LierSyncApp {
                                     .await;
                             }
                         });
-                        self.push_log(format!(
+                        let msg = format!(
                             "{} ({w}x{h}) -> {addr}",
                             tr(l, "Картинка буфера отправлена", "Clipboard image sent")
-                        ));
+                        );
+                        self.push_log(msg.clone());
+                        self.push_toast(msg, ToastKind::Success);
                     } else {
-                        self.push_log(tr(
+                        let msg = tr(
                             l,
                             "Буфер обмена пуст (нет текста и картинки)",
                             "Clipboard is empty (no text or image)",
-                        ));
+                        );
+                        self.push_log(msg);
+                        self.push_toast(msg, ToastKind::Warning);
                     }
                 } else {
-                    self.push_log(tr(
+                    let msg = tr(
                         l,
                         "Укажите получателя во вкладке «Отправка»",
                         "Select a recipient in Quick Send tab",
-                    ));
+                    );
+                    self.push_log(msg);
+                    self.push_toast(msg, ToastKind::Warning);
                 }
                 Task::none()
             }
@@ -1506,6 +1683,33 @@ impl LierSyncApp {
                 }
                 Task::none()
             }
+            Message::RefreshClipboardPreview => {
+                self.refresh_clipboard_preview();
+                Task::none()
+            }
+            Message::CopyHistoryClipboard(idx) => {
+                let entries = self.clipboard_guard.history();
+                if let Some(entry) = entries.get(idx) {
+                    let ok = if entry.is_image {
+                        entry
+                            .image_png
+                            .as_ref()
+                            .map(|png| set_clipboard_image_png(png).is_ok())
+                            .unwrap_or(false)
+                    } else {
+                        let _ = self.clipboard_guard.should_emit_local(&entry.full_text);
+                        set_clipboard_text(&entry.full_text).is_ok()
+                    };
+                    if ok {
+                        self.refresh_clipboard_preview();
+                        self.push_toast(
+                            tr(self.language, "Скопировано в буфер", "Copied to clipboard"),
+                            ToastKind::Success,
+                        );
+                    }
+                }
+                Task::none()
+            }
             Message::SelectChannelPolicy(policy) => {
                 self.channel_policy = policy;
                 self.save_config();
@@ -1542,14 +1746,84 @@ impl LierSyncApp {
                     tray.apply_language(lang);
                 }
                 self.ping_status = tr(lang, "Не проверялось", "Not checked").to_string();
-                self.send_status = tr(
-                    lang,
-                    "Перетащите файлы или выберите их кнопками",
-                    "Drag & drop files here or pick them below",
-                )
-                .to_string();
+                if !self.transfer_active {
+                    self.send_status = tr(
+                        lang,
+                        "Перетащите файлы или выберите их кнопками",
+                        "Drag & drop files here or pick them below",
+                    )
+                    .to_string();
+                }
                 self.save_config();
                 self.push_log(tr(lang, "Язык: Русский", "Language: English"));
+                Task::none()
+            }
+            Message::SelectTheme(theme) => {
+                self.theme_pref = theme;
+                self.save_config();
+                Task::none()
+            }
+            Message::ToggleMinimizeToTray(v) => {
+                self.minimize_to_tray_on_close = v;
+                self.save_config();
+                Task::none()
+            }
+            Message::ToggleConfirmIncoming(v) => {
+                self.confirm_incoming_files = v;
+                self.confirm_incoming_flag.store(v, Ordering::Relaxed);
+                self.save_config();
+                Task::none()
+            }
+            Message::ToggleNotifyOnReceive(v) => {
+                self.notify_on_receive = v;
+                self.save_config();
+                Task::none()
+            }
+            Message::ToggleAutostart(v) => {
+                self.autostart = v;
+                self.save_config();
+                Task::perform(async move { (v, set_autostart(v)) }, |(enabled, res)| {
+                    Message::AutostartResult(enabled, res)
+                })
+            }
+            Message::AutostartResult(v, res) => {
+                match res {
+                    Ok(()) => {
+                        self.autostart = v;
+                        self.save_config();
+                        self.push_toast(
+                            if v {
+                                tr(self.language, "Автозапуск включён", "Autostart enabled")
+                            } else {
+                                tr(self.language, "Автозапуск выключен", "Autostart disabled")
+                            },
+                            ToastKind::Success,
+                        );
+                    }
+                    Err(e) => {
+                        self.autostart = !v;
+                        self.save_config();
+                        self.push_toast(
+                            format!(
+                                "{}: {e}",
+                                tr(self.language, "Ошибка автозапуска", "Autostart error")
+                            ),
+                            ToastKind::Error,
+                        );
+                    }
+                }
+                Task::none()
+            }
+            Message::ToggleLogsDrawer => {
+                self.logs_open = !self.logs_open;
+                Task::none()
+            }
+            Message::ClearLogs => {
+                self.logs.clear();
+                Task::none()
+            }
+            Message::DismissToast(id) => {
+                self.toasts.retain(|t| t.id != id);
                 Task::none()
             }
             Message::ToggleEncryptTransport(enabled) => {
@@ -1625,25 +1899,32 @@ impl LierSyncApp {
                     let sec = self.security.clone();
                     let ui_tx = self.ui_tx.clone();
                     self.rt.spawn(async move {
-                        let msg = match pair_with_peer(addr, &id, &pin).await {
+                        let upd = match pair_with_peer(addr, &id, &pin).await {
                             Ok(peer) => {
                                 sec.add_or_update_trusted(
                                     &peer.device_id,
                                     &peer.device_name,
                                     &peer.fingerprint,
                                 );
-                                format!(
-                                    "{}: {} ({})",
-                                    tr(l, "Сопряжено", "Paired"),
-                                    peer.device_name,
-                                    peer.fingerprint
-                                )
+                                UiUpdate::PairFinished {
+                                    message: format!(
+                                        "{}: {} ({})",
+                                        tr(l, "Сопряжено", "Paired"),
+                                        peer.device_name,
+                                        peer.fingerprint
+                                    ),
+                                    ok: true,
+                                }
                             }
-                            Err(e) => {
-                                format!("{}: {e}", tr(l, "Ошибка сопряжения", "Pairing error"))
-                            }
+                            Err(e) => UiUpdate::PairFinished {
+                                message: format!(
+                                    "{}: {e}",
+                                    tr(l, "Ошибка сопряжения", "Pairing error")
+                                ),
+                                ok: false,
+                            },
                         };
-                        let _ = ui_tx.send(UiUpdate::PairFinished(msg)).await;
+                        let _ = ui_tx.send(upd).await;
                     });
                 } else {
                     self.pair_status = tr(l, "Укажите IP:порт пира", "Enter peer IP:port").into();
@@ -1764,21 +2045,63 @@ impl LierSyncApp {
                 });
                 Task::none()
             }
-            Message::InstallSendToShortcut => {
+            Message::InstallSendToShortcut => Task::perform(
+                async { install_windows_sendto() },
+                Message::SendToInstallResult,
+            ),
+            Message::SendToInstallResult(res) => {
                 let l = self.language;
-                match install_windows_sendto() {
+                match res {
                     Ok(path) => {
-                        self.push_log(format!(
+                        self.sendto_installed = true;
+                        let msg = format!(
                             "{}: {}",
-                            tr(l, "Ярлык SendTo создан", "SendTo shortcut created"),
+                            tr(
+                                l,
+                                "Добавлено в контекстное меню «Отправить»",
+                                "Added to Explorer SendTo menu"
+                            ),
                             path.display()
-                        ));
+                        );
+                        self.push_log(msg.clone());
+                        self.push_toast(msg, ToastKind::Success);
                     }
                     Err(e) => {
-                        self.push_log(format!(
+                        let msg = format!(
                             "{}: {e}",
                             tr(l, "Ошибка создания ярлыка SendTo", "SendTo shortcut error")
-                        ));
+                        );
+                        self.push_log(msg.clone());
+                        self.push_toast(msg, ToastKind::Error);
+                    }
+                }
+                Task::none()
+            }
+            Message::RemoveSendToShortcut => Task::perform(
+                async { uninstall_windows_sendto() },
+                Message::SendToRemoveResult,
+            ),
+            Message::SendToRemoveResult(res) => {
+                let l = self.language;
+                match res {
+                    Ok(()) => {
+                        self.sendto_installed = false;
+                        let msg = tr(
+                            l,
+                            "Удалено из меню «Отправить»",
+                            "Removed from Explorer SendTo menu",
+                        )
+                        .to_string();
+                        self.push_log(msg.clone());
+                        self.push_toast(msg, ToastKind::Info);
+                    }
+                    Err(e) => {
+                        let msg = format!(
+                            "{}: {e}",
+                            tr(l, "Ошибка удаления ярлыка SendTo", "SendTo remove error")
+                        );
+                        self.push_log(msg.clone());
+                        self.push_toast(msg, ToastKind::Error);
                     }
                 }
                 Task::none()
@@ -1797,25 +2120,31 @@ impl LierSyncApp {
 
     fn view(&self, _window: window::Id) -> Element<'_, Message> {
         let l = self.language;
+        let p = resolve_palette(self.theme_pref, self.system_is_dark);
+
         let active_medium = select_active_medium(self.channel_policy, &self.channels)
             .map(|m| m.to_string())
             .unwrap_or_else(|| tr(l, "Нет канала", "No channel").to_string());
 
         let logo_widget = iced_image(self.logo_handle.clone()).width(28).height(28);
+        let accent_teal = p.accent_teal;
 
-        let version_badge = container(text("v1.2").size(11).color(ACCENT_TEAL))
+        let version_badge = container(text("v1.3").size(11).color(accent_teal))
             .padding([3, 8])
-            .style(|_| container::Style {
-                background: Some(Background::Color(BG_ELEVATED)),
-                border: Border {
-                    width: 1.0,
-                    color: Color {
-                        a: 0.35,
-                        ..ACCENT_TEAL
+            .style(move |theme| {
+                let pal = theme::LierPalette::from_theme(theme);
+                container::Style {
+                    background: Some(Background::Color(pal.bg_elevated)),
+                    border: Border {
+                        width: 1.0,
+                        color: Color {
+                            a: 0.35,
+                            ..pal.accent_teal
+                        },
+                        radius: 4.0.into(),
                     },
-                    radius: 4.0.into(),
-                },
-                ..container::Style::default()
+                    ..container::Style::default()
+                }
             });
 
         let header = container(
@@ -1832,7 +2161,7 @@ impl LierSyncApp {
                             self.local_addr_label
                         ))
                         .size(13)
-                        .color(ACCENT_TEAL),
+                        .color(p.accent_teal),
                         text(format!(
                             "{} · {}: {} · {active_medium}",
                             self.identity.device_name,
@@ -1840,7 +2169,7 @@ impl LierSyncApp {
                             self.peers.len()
                         ))
                         .size(11)
-                        .color(TEXT_MUTED),
+                        .color(p.text_muted),
                     ]
                     .align_x(Alignment::End)
                     .spacing(2),
@@ -1909,12 +2238,18 @@ impl LierSyncApp {
         .align_y(Alignment::Center);
 
         let body: Element<'_, Message> = match self.tab {
-            ActiveTab::QuickSend => self.view_quick_send(),
-            ActiveTab::SyncFolders => self.view_sync_folders(),
-            ActiveTab::Clipboard => self.view_clipboard(),
-            ActiveTab::Channels => self.view_channels(),
-            ActiveTab::Settings => self.view_settings(),
-            ActiveTab::About => self.view_about(),
+            ActiveTab::QuickSend => views::quick_send::view(self, p),
+            ActiveTab::SyncFolders => views::sync_folders::view(self, p),
+            ActiveTab::Clipboard => views::clipboard::view(self, p),
+            ActiveTab::Channels => views::channels::view(self, p),
+            ActiveTab::Settings => views::settings::view(self, p),
+            ActiveTab::About => views::about::view(self, p),
+        };
+
+        let logs_label = if self.logs_open {
+            format!("{} ({}) ▼", tr(l, "Журнал", "Logs"), self.logs.len())
+        } else {
+            format!("{} ({}) ▲", tr(l, "Журнал", "Logs"), self.logs.len())
         };
 
         let footer = container(
@@ -1925,7 +2260,7 @@ impl LierSyncApp {
                     self.receive_dir.display()
                 ))
                 .size(11)
-                .color(TEXT_MUTED),
+                .color(p.text_muted),
                 button(
                     row![
                         icon(ICON_FOLDER, 13.0),
@@ -1937,9 +2272,12 @@ impl LierSyncApp {
                 .on_press(Message::OpenDownloadsFolder)
                 .style(secondary_btn_style),
                 Space::new().width(Fill),
+                button(text(logs_label).size(11))
+                    .on_press(Message::ToggleLogsDrawer)
+                    .style(secondary_btn_style),
                 text(format!("ID: {}", self.identity.fingerprint))
                     .size(11)
-                    .color(TEXT_MUTED),
+                    .color(p.text_muted),
             ]
             .spacing(10)
             .align_y(Alignment::Center),
@@ -1947,1219 +2285,57 @@ impl LierSyncApp {
         .padding([7, 12])
         .style(surface_card_style);
 
-        container(
-            column![header, tabs, container(body).height(Fill), footer]
-                .spacing(10)
-                .padding(14),
-        )
-        .width(Fill)
-        .height(Fill)
-        .into()
+        let mut root_col = column![header, tabs, container(body).height(Fill)].spacing(10);
+        if self.logs_open {
+            root_col = root_col.push(views::logs_drawer::view(self, p));
+        }
+        root_col = root_col.push(footer);
+
+        let base = container(root_col.padding(14)).width(Fill).height(Fill);
+
+        let mut layers: Vec<Element<'_, Message>> = vec![base.into()];
+        if self.drag_hovering {
+            layers.push(views::overlays::drag_overlay(self, p));
+        }
+        if let Some(modal) = views::overlays::incoming_approval_modal(self, p) {
+            layers.push(modal);
+        }
+        if !self.toasts.is_empty() {
+            layers.push(views::overlays::toast_stack(self, p));
+        }
+
+        stack(layers).width(Fill).height(Fill).into()
     }
+}
 
-    fn view_quick_send(&self) -> Element<'_, Message> {
-        let l = self.language;
-        let mut peers_col = column![
-            row![
-                text(tr(l, "1. Получатель", "1. Recipient")).size(15),
-                Space::new().width(Fill),
-                text(self.active_recipient_label())
-                    .size(12)
-                    .color(ACCENT_TEAL),
-            ]
-            .align_y(Alignment::Center),
-        ]
-        .spacing(6);
-
-        if self.peers.is_empty() {
-            peers_col = peers_col.push(
-                text(tr(
-                    l,
-                    "Устройства в сети появятся автоматически. Либо введите адрес с другого устройства («Мой адрес»).",
-                    "Devices on your network appear automatically, or enter the address shown on the other device.",
-                ))
-                .size(12)
-                .color(TEXT_MUTED),
-            );
-        } else {
-            for (i, peer) in self.peers.iter().enumerate() {
-                let selected = self.selected_peer_idx == Some(i);
-                let label = format!("{} ({}) — {}", peer.device_name, peer.os, peer.addr);
-                let btn = button(text(label).size(13))
-                    .on_press(Message::SelectPeer(i))
-                    .style(if selected {
-                        teal_btn_style
-                    } else {
-                        secondary_btn_style
-                    });
-                peers_col = peers_col.push(btn);
-            }
-        }
-
-        peers_col = peers_col.push(
-            row![
-                text(tr(l, "IP:порт:", "IP:port:"))
-                    .size(13)
-                    .color(TEXT_MUTED),
-                text_input("192.168.43.1:47789", &self.manual_addr)
-                    .on_input(Message::ManualAddrChanged)
-                    .width(210),
-                button(
-                    row![
-                        icon(ICON_SEARCH, 14.0),
-                        text(tr(l, "Проверить", "Ping")).size(12)
-                    ]
-                    .spacing(5)
-                    .align_y(Alignment::Center)
-                )
-                .on_press(Message::PingTarget)
-                .style(secondary_btn_style),
-                text(&self.ping_status).size(12).color(TEXT_MUTED),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-        );
-
-        let peers_card = container(peers_col)
-            .padding(12)
-            .width(Fill)
-            .style(surface_card_style);
-
-        let actions = row![
-            text(tr(l, "2. Файлы и папки", "2. Files & Folders")).size(15),
-            Space::new().width(Fill),
-            button(
-                row![
-                    icon(ICON_FILE, 14.0),
-                    text(tr(l, "Выбрать файлы", "Pick files")).size(12)
-                ]
-                .spacing(5)
-                .align_y(Alignment::Center)
-            )
-            .on_press(Message::PickFiles)
-            .style(secondary_btn_style),
-            button(
-                row![
-                    icon(ICON_FOLDER, 14.0),
-                    text(tr(l, "Добавить папку", "Add folder")).size(12)
-                ]
-                .spacing(5)
-                .align_y(Alignment::Center)
-            )
-            .on_press(Message::PickFolderForSend)
-            .style(secondary_btn_style),
-            button(
-                row![
-                    icon(ICON_TRASH, 14.0),
-                    text(tr(l, "Очистить", "Clear")).size(12)
-                ]
-                .spacing(5)
-                .align_y(Alignment::Center)
-            )
-            .on_press(Message::ClearQueue)
-            .style(crimson_btn_style),
-            text(format!(
-                "{}: {}",
-                tr(l, "В очереди", "Queued"),
-                self.send_queue.len()
-            ))
-            .size(12)
-            .color(TEXT_MUTED),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center);
-
-        let mut queue_col = column![].spacing(4);
-        if self.send_queue.is_empty() {
-            queue_col = queue_col.push(
-                text(tr(
-                    l,
-                    "Перетащите сюда любое количество файлов или папок",
-                    "Drag & drop any files or folders here",
-                ))
-                .size(12)
-                .color(TEXT_MUTED),
-            );
-        } else {
-            for (i, path) in self.send_queue.iter().enumerate() {
-                let kind_icon = if path.is_dir() {
-                    ICON_FOLDER
-                } else {
-                    ICON_FILE
-                };
-                queue_col = queue_col.push(
-                    row![
-                        icon(kind_icon, 14.0),
-                        text(path.display().to_string()).size(12).width(Fill),
-                        button(icon(ICON_CLOSE, 13.0))
-                            .on_press(Message::RemoveQueuedItem(i))
-                            .style(button::text),
-                    ]
-                    .spacing(6)
-                    .align_y(Alignment::Center),
-                );
-            }
-        }
-
-        let send_btn = button(
-            row![
-                icon(ICON_SEND, 15.0),
-                text(tr(l, "Отправить всё", "Send all")).size(13)
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),
-        )
-        .on_press_maybe(
-            (!self.send_queue.is_empty() && self.target_addr().is_some())
-                .then_some(Message::SendBatch),
-        )
-        .style(teal_btn_style);
-
-        let transfer_card = container(
-            column![
-                actions,
-                scrollable(queue_col).height(100),
-                row![send_btn, progress_bar(0.0..=1.0, self.send_progress)]
-                    .spacing(12)
-                    .align_y(Alignment::Center),
-                text(&self.send_status).size(12).color(TEXT_MUTED),
-            ]
-            .spacing(8),
-        )
-        .padding(12)
-        .width(Fill)
-        .style(surface_card_style);
-
-        let mut hist_col = column![
-            row![
-                text(tr(l, "История передачи файлов:", "Transfer history:")).size(13),
-                Space::new().width(Fill),
-                button(text(tr(l, "Очистить", "Clear")).size(11))
-                    .on_press(Message::ClearTransferHistory)
-                    .style(secondary_btn_style),
-            ]
-            .align_y(Alignment::Center)
-        ]
-        .spacing(4);
-        if self.transfer_history.is_empty() {
-            hist_col = hist_col.push(
-                text(tr(
-                    l,
-                    "Отправленные и полученные файлы будут сохраняться здесь",
-                    "Sent and received files will appear here",
-                ))
-                .size(12)
-                .color(TEXT_MUTED),
-            );
-        } else {
-            let unit_b = tr(l, "Б", "B");
-            for item in self.transfer_history.iter().take(20) {
-                let (dir_icon, dir_txt) = match item.direction {
-                    TransferDirection::Sent => (ICON_ARROW_UP, tr(l, "Отпр.", "Sent")),
-                    TransferDirection::Received => (ICON_ARROW_DOWN, tr(l, "Получ.", "Recv")),
-                };
-                let p = PathBuf::from(&item.path);
-                hist_col = hist_col.push(
-                    row![
-                        icon(dir_icon, 13.0),
-                        text(format!(
-                            "{} · {dir_txt} · {} ({} {unit_b}) · {}",
-                            item.time, item.file_name, item.bytes, item.peer
-                        ))
-                        .size(12)
-                        .width(Fill),
-                        button(text(tr(l, "Открыть", "Open")).size(11))
-                            .on_press(Message::OpenPath(p.clone()))
-                            .style(teal_btn_style),
-                        button(text(tr(l, "Папка", "Folder")).size(11))
-                            .on_press(Message::RevealPath(p))
-                            .style(secondary_btn_style),
-                    ]
-                    .spacing(6)
-                    .align_y(Alignment::Center),
-                );
-            }
-        }
-        let received_card = container(scrollable(hist_col).height(105))
-            .padding(10)
-            .width(Fill)
-            .style(surface_card_style);
-
-        column![
-            peers_card,
-            transfer_card,
-            received_card,
-            self.view_logs_card(85.0)
-        ]
-        .spacing(8)
-        .into()
-    }
-
-    fn view_sync_folders(&self) -> Element<'_, Message> {
-        let l = self.language;
-        let dir_opts = dir_choices(l);
-        let add_bar = container(
-            row![
-                text("ID:").size(13).color(TEXT_MUTED),
-                text_input("default", &self.new_folder_id)
-                    .on_input(Message::NewFolderIdChanged)
-                    .width(95),
-                text(tr(l, "Пир:", "Peer:")).size(13).color(TEXT_MUTED),
-                text_input("192.168.43.1:47789", &self.new_folder_remote)
-                    .on_input(Message::NewFolderRemoteChanged)
-                    .width(155),
-                pick_list(
-                    dir_opts,
-                    Some(DirChoice(self.new_folder_direction, l)),
-                    |c| Message::NewFolderDirectionSelected(c.0),
-                )
-                .width(195),
-                button(
-                    row![
-                        icon(ICON_PLUS, 14.0),
-                        text(tr(l, "Выбрать папку", "Choose folder")).size(12)
-                    ]
-                    .spacing(5)
-                    .align_y(Alignment::Center)
-                )
-                .on_press(Message::PickSyncFolder)
-                .style(teal_btn_style),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-        )
-        .padding(12)
-        .width(Fill)
-        .style(surface_card_style);
-
-        let mut list_col = column![].spacing(8);
-        if self.shared_folders.is_empty() {
-            list_col = list_col.push(
-                container(
-                    text(tr(
-                        l,
-                        "Общих папок пока нет. Укажите одинаковый ID папки, выберите направление и папку на диске.",
-                        "No shared folders yet. Enter matching folder ID, pick direction, and choose a folder.",
-                    ))
-                    .size(13)
-                    .color(TEXT_MUTED),
-                )
-                .padding(12)
-                .width(Fill)
-                .style(surface_card_style),
-            );
-        } else {
-            for (i, folder) in self.shared_folders.iter().enumerate() {
-                let auto_on = folder.auto_sync.load(Ordering::Relaxed);
-                let mut card_col = column![
-                    row![
-                        icon(ICON_FOLDER, 18.0),
-                        column![
-                            text(&folder.id).size(15),
-                            text(folder.path.display().to_string())
-                                .size(12)
-                                .color(TEXT_MUTED),
-                            text(&folder.status).size(12).color(ACCENT_TEAL),
-                        ]
-                        .spacing(2)
-                        .width(Fill),
-                        pick_list(dir_opts, Some(DirChoice(folder.direction, l)), move |c| {
-                            Message::ChangeFolderDirection(i, c.0)
-                        },)
-                        .width(175),
-                        checkbox(auto_on)
-                            .label(tr(l, "Авто", "Auto"))
-                            .on_toggle(move |v| Message::ToggleFolderAuto(i, v)),
-                        button(
-                            row![
-                                icon(ICON_FOLDER, 14.0),
-                                text(tr(l, "Открыть", "Open")).size(12)
-                            ]
-                            .spacing(4)
-                            .align_y(Alignment::Center)
-                        )
-                        .on_press(Message::OpenPath(folder.path.clone()))
-                        .style(secondary_btn_style),
-                        button(
-                            row![
-                                icon(ICON_SEARCH, 14.0),
-                                text(tr(l, "Сравнить", "Compare")).size(12)
-                            ]
-                            .spacing(4)
-                            .align_y(Alignment::Center)
-                        )
-                        .on_press(Message::CompareFolder(i))
-                        .style(secondary_btn_style),
-                        button(
-                            row![
-                                icon(ICON_SYNC, 14.0),
-                                text(tr(l, "Синхр.", "Sync")).size(12)
-                            ]
-                            .spacing(4)
-                            .align_y(Alignment::Center)
-                        )
-                        .on_press(Message::SyncFolder(i))
-                        .style(teal_btn_style),
-                        button(icon(ICON_TRASH, 14.0))
-                            .on_press(Message::RemoveFolder(i))
-                            .style(crimson_btn_style),
-                    ]
-                    .spacing(6)
-                    .align_y(Alignment::Center)
-                ]
-                .spacing(6);
-
-                if let Some(prev) = &folder.last_preview {
-                    card_col = card_col.push(
-                        text(format!(
-                            "{}: {} {} | {} {} | {} {}",
-                            tr(l, "Сравнение", "Diff"),
-                            tr(l, "скачать", "download"),
-                            prev.to_download.len(),
-                            tr(l, "отдать", "upload"),
-                            prev.to_upload.len(),
-                            tr(l, "конфликты", "conflicts"),
-                            prev.conflicts.len()
-                        ))
-                        .size(12)
-                        .color(TEXT_MUTED),
-                    );
+fn core_event_stream(handle: &ReceiverHandle<CoreEvent>) -> impl Stream<Item = CoreEvent> + use<> {
+    let rx_arc = Arc::clone(&handle.1);
+    stream::channel(
+        64,
+        move |mut output: iced::futures::channel::mpsc::Sender<CoreEvent>| async move {
+            let mut rx = rx_arc.lock().await;
+            while let Some(ev) = rx.recv().await {
+                if output.send(ev).await.is_err() {
+                    break;
                 }
-
-                list_col = list_col.push(
-                    container(card_col)
-                        .padding(12)
-                        .width(Fill)
-                        .style(surface_card_style),
-                );
             }
-        }
-
-        column![
-            add_bar,
-            scrollable(list_col).height(Fill),
-            self.view_logs_card(120.0),
-        ]
-        .spacing(10)
-        .into()
-    }
-
-    fn view_clipboard(&self) -> Element<'_, Message> {
-        let l = self.language;
-        let controls = container(
-            row![
-                checkbox(self.auto_clipboard)
-                    .label(tr(
-                        l,
-                        "Автосинхронизация буфера обмена (в фоне, анти-эхо)",
-                        "Auto-sync clipboard (background, anti-echo)",
-                    ))
-                    .on_toggle(Message::ToggleAutoClipboard),
-                Space::new().width(Fill),
-                button(
-                    row![
-                        icon(ICON_ARROW_DOWN, 14.0),
-                        text(tr(l, "Получить с устройства", "Pull from peer")).size(12)
-                    ]
-                    .spacing(6)
-                    .align_y(Alignment::Center)
-                )
-                .on_press(Message::PullClipboardNow)
-                .style(secondary_btn_style),
-                button(
-                    row![
-                        icon(ICON_CLIPBOARD, 14.0),
-                        text(tr(l, "Отправить сейчас", "Send now")).size(12)
-                    ]
-                    .spacing(6)
-                    .align_y(Alignment::Center)
-                )
-                .on_press(Message::SendClipboardNow)
-                .style(teal_btn_style),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-        )
-        .padding(12)
-        .width(Fill)
-        .style(surface_card_style);
-
-        let entries = self.clipboard_guard.history();
-        let mut hist_col =
-            column![text(tr(l, "История буфера обмена:", "Clipboard history:")).size(15)]
-                .spacing(6);
-        if entries.is_empty() {
-            hist_col = hist_col.push(
-                text(tr(l, "История пуста", "History is empty"))
-                    .size(13)
-                    .color(TEXT_MUTED),
-            );
-        } else {
-            for entry in entries {
-                let (dir_icon, dir_label) = match entry.direction {
-                    ClipboardDirection::Sent => (ICON_ARROW_UP, tr(l, "Отправлено", "Sent")),
-                    ClipboardDirection::Received => {
-                        (ICON_ARROW_DOWN, tr(l, "Получено", "Received"))
-                    }
-                };
-                hist_col = hist_col.push(
-                    container(
-                        column![
-                            row![
-                                icon(dir_icon, 14.0),
-                                text(format!(
-                                    "{dir_label} · {} · {}",
-                                    entry.timestamp.format("%H:%M:%S"),
-                                    entry.peer_name
-                                ))
-                                .size(12)
-                                .color(TEXT_MUTED),
-                            ]
-                            .spacing(6)
-                            .align_y(Alignment::Center),
-                            text(entry.preview).size(13),
-                        ]
-                        .spacing(3),
-                    )
-                    .padding(10)
-                    .width(Fill)
-                    .style(surface_card_style),
-                );
-            }
-        }
-
-        column![controls, scrollable(hist_col).height(Fill)]
-            .spacing(10)
-            .into()
-    }
-
-    fn view_channels(&self) -> Element<'_, Message> {
-        let l = self.language;
-        let policy_opts = policy_choices(l);
-        let sec_pin = self.security.pairing_pin();
-        let my_info_card = container(
-            row![
-                column![
-                    text(tr(
-                        l,
-                        "Подключение, QR и проверка связи",
-                        "Connection, QR & Diagnostics"
-                    ))
-                    .size(15),
-                    row![
-                        text(format!(
-                            "{}: {}",
-                            tr(l, "Мой адрес", "My address"),
-                            self.local_addr_label
-                        ))
-                        .size(13)
-                        .color(ACCENT_TEAL),
-                        button(
-                            row![
-                                icon(ICON_COPY, 14.0),
-                                text(tr(l, "Копировать", "Copy")).size(12)
-                            ]
-                            .spacing(5)
-                            .align_y(Alignment::Center)
-                        )
-                        .on_press(Message::CopyMyAddress)
-                        .style(secondary_btn_style),
-                    ]
-                    .spacing(10)
-                    .align_y(Alignment::Center),
-                    text(format!(
-                        "PIN: {sec_pin} · ADB: adb reverse tcp:{} tcp:{} -> 127.0.0.1:{}",
-                        self.p2p_port, self.p2p_port, self.p2p_port
-                    ))
-                    .size(12)
-                    .color(TEXT_MUTED),
-                    row![
-                        text(tr(l, "Проверить пир:", "Ping peer:"))
-                            .size(13)
-                            .color(TEXT_MUTED),
-                        text_input("192.168.43.1:47789", &self.manual_addr)
-                            .on_input(Message::ManualAddrChanged)
-                            .width(200),
-                        button(
-                            row![
-                                icon(ICON_SEARCH, 14.0),
-                                text(tr(l, "Проверить связь", "Ping peer")).size(12)
-                            ]
-                            .spacing(5)
-                            .align_y(Alignment::Center)
-                        )
-                        .on_press(Message::PingTarget)
-                        .style(teal_btn_style),
-                        text(&self.ping_status).size(12).color(TEXT_MUTED),
-                    ]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
-                ]
-                .spacing(8)
-                .width(Fill),
-                column![
-                    iced_image(self.qr_handle.clone()).width(116).height(116),
-                    text(tr(l, "Сканируйте с телефона", "Scan from phone"))
-                        .size(11)
-                        .color(TEXT_MUTED),
-                ]
-                .spacing(4)
-                .align_x(Alignment::Center),
-            ]
-            .spacing(12)
-            .align_y(Alignment::Center),
-        )
-        .padding(12)
-        .width(Fill)
-        .style(surface_card_style);
-
-        let policy_card = container(
-            column![
-                row![
-                    text(tr(l, "Приоритет маршрутизации:", "Routing policy:"))
-                        .size(13)
-                        .color(TEXT_MUTED),
-                    pick_list(
-                        policy_opts,
-                        Some(PolicyChoice(self.channel_policy, l)),
-                        |c| Message::SelectChannelPolicy(c.0),
-                    )
-                    .width(340),
-                ]
-                .spacing(10)
-                .align_y(Alignment::Center),
-                row![
-                    text(tr(l, "Relay / Внешний IP:", "Relay / External IP:"))
-                        .size(13)
-                        .color(TEXT_MUTED),
-                    text_input("relay.larevole.org:47790", &self.relay_endpoint)
-                        .on_input(Message::RelayEndpointChanged)
-                        .width(280),
-                ]
-                .spacing(10)
-                .align_y(Alignment::Center),
-            ]
-            .spacing(8),
-        )
-        .padding(12)
-        .width(Fill)
-        .style(surface_card_style);
-
-        let mut cards = column![].spacing(8);
-        for ch in &self.channels {
-            let badge_color = if ch.available {
-                ACCENT_TEAL
-            } else {
-                TEXT_MUTED
-            };
-            let badge = if ch.available {
-                tr(l, "Активен", "Active")
-            } else {
-                tr(l, "Ожидание", "Standby")
-            };
-            cards = cards.push(
-                container(
-                    column![
-                        row![
-                            icon(ICON_CHANNELS, 15.0),
-                            text(ch.medium.to_string()).size(14).width(Fill),
-                            text(badge).size(12).color(badge_color),
-                        ]
-                        .spacing(8)
-                        .align_y(Alignment::Center),
-                        text(&ch.endpoint_hint).size(12).color(TEXT_MUTED),
-                        text(ch.bandwidth_note).size(12).color(TEXT_MUTED),
-                    ]
-                    .spacing(3),
-                )
-                .padding(10)
-                .width(Fill)
-                .style(surface_card_style),
-            );
-        }
-
-        let mut bt_rows = column![
-            row![
-                text("Bluetooth RFCOMM SPP").size(15),
-                Space::new().width(Fill),
-                button(text(tr(l, "Обновить", "Refresh")).size(12))
-                    .on_press(Message::RefreshBtDevices)
-                    .style(secondary_btn_style),
-                button(text(tr(l, "Буфер по BT", "Clipboard BT")).size(12))
-                    .on_press(Message::SendClipboardBluetooth)
-                    .style(teal_btn_style),
-                button(text(tr(l, "Очередь по BT", "Files BT")).size(12))
-                    .on_press(Message::SendQueueBluetooth)
-                    .style(secondary_btn_style),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-        ]
-        .spacing(6);
-        if self.bt_devices.is_empty() {
-            bt_rows = bt_rows.push(
-                text(tr(
-                    l,
-                    "Сопряжённых Bluetooth-устройств не найдено (выполните сопряжение в Windows).",
-                    "No paired Bluetooth devices found (pair in Windows settings first).",
-                ))
-                .size(12)
-                .color(TEXT_MUTED),
-            );
-        } else {
-            for dev in &self.bt_devices {
-                let selected = dev.mac == self.selected_bt_mac;
-                bt_rows = bt_rows.push(
-                    button(text(format!("{} — {}", dev.name, dev.mac)).size(12))
-                        .on_press(Message::SelectBtDevice(dev.mac.clone()))
-                        .style(if selected {
-                            teal_btn_style
-                        } else {
-                            secondary_btn_style
-                        }),
-                );
-            }
-        }
-        let bt_card = container(bt_rows)
-            .padding(12)
-            .width(Fill)
-            .style(surface_card_style);
-
-        column![
-            my_info_card,
-            policy_card,
-            bt_card,
-            scrollable(cards).height(Fill)
-        ]
-        .spacing(10)
-        .into()
-    }
-
-    fn view_settings(&self) -> Element<'_, Message> {
-        let l = self.language;
-        let policy_opts = policy_choices(l);
-
-        let lang_card = container(
-            column![
-                text(tr(l, "Язык интерфейса", "Interface Language")).size(15),
-                text(tr(
-                    l,
-                    "Переключение применяется мгновенно и сохраняется между запусками.",
-                    "Switches immediately across tabs and tray menu, saved automatically.",
-                ))
-                .size(12)
-                .color(TEXT_MUTED),
-                row![
-                    button(text("Русский").size(13))
-                        .on_press(Message::SelectLanguage(AppLanguage::Ru))
-                        .style(if l == AppLanguage::Ru {
-                            teal_btn_style
-                        } else {
-                            secondary_btn_style
-                        }),
-                    button(text("English").size(13))
-                        .on_press(Message::SelectLanguage(AppLanguage::En))
-                        .style(if l == AppLanguage::En {
-                            teal_btn_style
-                        } else {
-                            secondary_btn_style
-                        }),
-                ]
-                .spacing(10),
-            ]
-            .spacing(8),
-        )
-        .padding(14)
-        .width(Fill)
-        .style(surface_card_style);
-
-        let behavior_card = container(
-            column![
-                text(tr(l, "Поведение и фоновый режим", "Behavior & Background")).size(15),
-                checkbox(self.auto_clipboard)
-                    .label(tr(
-                        l,
-                        "Автосинхронизация буфера обмена (в фоне, анти-эхо)",
-                        "Auto-sync clipboard (background, anti-echo)",
-                    ))
-                    .on_toggle(Message::ToggleAutoClipboard),
-                row![
-                    text(format!(
-                        "{}: {}",
-                        tr(l, "Папка приёма файлов", "Receive directory"),
-                        self.receive_dir.display()
-                    ))
-                    .size(12)
-                    .color(TEXT_MUTED)
-                    .width(Fill),
-                    button(
-                        row![
-                            icon(ICON_FOLDER, 14.0),
-                            text(tr(l, "Открыть папку", "Open folder")).size(12)
-                        ]
-                        .spacing(5)
-                        .align_y(Alignment::Center)
-                    )
-                    .on_press(Message::OpenDownloadsFolder)
-                    .style(secondary_btn_style),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-                row![
-                    text(tr(
-                        l,
-                        "При закрытии окна LierSync продолжает работать в трее.",
-                        "Closing the window keeps LierSync running in the system tray.",
-                    ))
-                    .size(12)
-                    .color(TEXT_MUTED)
-                    .width(Fill),
-                    button(text(tr(l, "Свернуть в трей", "Minimize to tray")).size(12))
-                        .on_press(Message::HideToTray)
-                        .style(secondary_btn_style),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-                row![
-                    text(tr(
-                        l,
-                        "Интеграция с проводником: ПКМ -> Отправить -> LierSync.",
-                        "Windows Explorer integration: Right-click -> Send to -> LierSync.",
-                    ))
-                    .size(12)
-                    .color(TEXT_MUTED)
-                    .width(Fill),
-                    button(text(tr(l, "Добавить в «Отправить»", "Add to SendTo")).size(12))
-                        .on_press(Message::InstallSendToShortcut)
-                        .style(secondary_btn_style),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-            ]
-            .spacing(10),
-        )
-        .padding(14)
-        .width(Fill)
-        .style(surface_card_style);
-
-        let network_card = container(
-            column![
-                text(tr(
-                    l,
-                    "Сеть и каналы по умолчанию",
-                    "Default Network & Routing"
-                ))
-                .size(15),
-                row![
-                    text(tr(l, "Адрес пира по умолчанию:", "Default peer address:"))
-                        .size(13)
-                        .color(TEXT_MUTED),
-                    text_input("192.168.43.1:47789", &self.manual_addr)
-                        .on_input(Message::ManualAddrChanged)
-                        .width(220),
-                ]
-                .spacing(10)
-                .align_y(Alignment::Center),
-                row![
-                    text(tr(l, "Приоритет маршрутизации:", "Routing policy:"))
-                        .size(13)
-                        .color(TEXT_MUTED),
-                    pick_list(
-                        policy_opts,
-                        Some(PolicyChoice(self.channel_policy, l)),
-                        |c| Message::SelectChannelPolicy(c.0),
-                    )
-                    .width(340),
-                ]
-                .spacing(10)
-                .align_y(Alignment::Center),
-                row![
-                    text(tr(l, "Relay / Внешний IP:", "Relay / External IP:"))
-                        .size(13)
-                        .color(TEXT_MUTED),
-                    text_input("relay.larevole.org:47790", &self.relay_endpoint)
-                        .on_input(Message::RelayEndpointChanged)
-                        .width(280),
-                ]
-                .spacing(10)
-                .align_y(Alignment::Center),
-            ]
-            .spacing(10),
-        )
-        .padding(14)
-        .width(Fill)
-        .style(surface_card_style);
-
-        let sec = self.security.snapshot();
-        let mut trusted_col = column![].spacing(6);
-        if sec.trusted_peers.is_empty() {
-            trusted_col = trusted_col.push(
-                text(tr(
-                    l,
-                    "Доверенных устройств пока нет. Выполните сопряжение по PIN или QR.",
-                    "No trusted devices yet. Pair using PIN or QR.",
-                ))
-                .size(12)
-                .color(TEXT_MUTED),
-            );
-        } else {
-            for tp in &sec.trusted_peers {
-                let key = tp.device_id.clone();
-                trusted_col = trusted_col.push(
-                    row![
-                        text(format!(
-                            "{} · {} ({})",
-                            tp.device_name, tp.fingerprint, tp.added_at
-                        ))
-                        .size(12)
-                        .width(Fill),
-                        button(icon(ICON_TRASH, 13.0))
-                            .on_press(Message::RemoveTrustedPeer(key))
-                            .style(crimson_btn_style),
-                    ]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
-                );
-            }
-        }
-
-        let security_card = container(
-            column![
-                text(tr(l, "Безопасность и сопряжение", "Security & Pairing")).size(15),
-                checkbox(sec.encrypt_transport)
-                    .label(tr(
-                        l,
-                        "Шифровать соединения (X25519 + ChaCha20-Poly1305)",
-                        "Encrypt connections (X25519 + ChaCha20-Poly1305)",
-                    ))
-                    .on_toggle(Message::ToggleEncryptTransport),
-                checkbox(sec.whitelist_only)
-                    .label(tr(
-                        l,
-                        "Только доверенные устройства (белый список)",
-                        "Trusted devices only (whitelist)",
-                    ))
-                    .on_toggle(Message::ToggleWhitelistOnly),
-                row![
-                    text(format!(
-                        "{}: {}",
-                        tr(l, "PIN этого ПК", "This PC pairing PIN"),
-                        sec.pairing_pin
-                    ))
-                    .size(13)
-                    .color(ACCENT_TEAL),
-                    button(text(tr(l, "Новый PIN", "Rotate PIN")).size(12))
-                        .on_press(Message::RotatePairingPin)
-                        .style(secondary_btn_style),
-                ]
-                .spacing(10)
-                .align_y(Alignment::Center),
-                row![
-                    text(tr(
-                        l,
-                        "Сопрячь с пиром (IP выше):",
-                        "Pair target peer (PIN):"
-                    ))
-                    .size(12)
-                    .color(TEXT_MUTED),
-                    text_input("PIN", &self.pair_pin_input)
-                        .on_input(Message::PairPinInputChanged)
-                        .width(100),
-                    button(text(tr(l, "Сопрячь", "Pair")).size(12))
-                        .on_press(Message::PairTargetPeer)
-                        .style(teal_btn_style),
-                    text(&self.pair_status).size(12).color(ACCENT_TEAL),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-                rule::horizontal(1),
-                text(tr(l, "Доверенные устройства:", "Trusted devices:")).size(13),
-                trusted_col,
-            ]
-            .spacing(8),
-        )
-        .padding(14)
-        .width(Fill)
-        .style(surface_card_style);
-
-        scrollable(column![lang_card, security_card, behavior_card, network_card].spacing(10))
-            .height(Fill)
-            .into()
-    }
-
-    fn view_about(&self) -> Element<'_, Message> {
-        let l = self.language;
-        let logo_large = iced_image(self.logo_handle.clone()).width(56).height(56);
-        container(
-            column![
-                row![
-                    logo_large,
-                    column![
-                        row![
-                            text("LierSync").size(22),
-                            text("v1.2").size(13).color(ACCENT_TEAL),
-                        ]
-                        .spacing(8)
-                        .align_y(Alignment::Center),
-                        text(tr(
-                            l,
-                            "Фоновая работа в системном трее при закрытии окна",
-                            "Background system tray operation when window is closed",
-                        ))
-                        .size(12)
-                        .color(TEXT_MUTED),
-                    ]
-                    .spacing(3),
-                ]
-                .spacing(12)
-                .align_y(Alignment::Center),
-                rule::horizontal(1),
-                text(tr(
-                    l,
-                    "Лёгкий нативный P2P-клиент для передачи файлов, синхронизации папок и общего буфера обмена.",
-                    "Lightweight native P2P client for fast file transfers, folder sync and shared clipboard.",
-                ))
-                .size(13),
-                text(tr(
-                    l,
-                    "Разработчик: LaRevole (LaRCorp)",
-                    "Developer: LaRevole (LaRCorp)",
-                ))
-                .size(13)
-                .color(TEXT_MUTED),
-                text(tr(
-                    l,
-                    "Лицензия: GNU General Public License v3.0 (GPLv3)",
-                    "License: GNU General Public License v3.0 (GPLv3)",
-                ))
-                .size(13)
-                .color(TEXT_MUTED),
-                rule::horizontal(1),
-                text(format!("{}: {}", tr(l, "Имя узла", "Node name"), self.identity.device_name)).size(12),
-                text(format!("{}: {}", tr(l, "Отпечаток", "Fingerprint"), self.identity.fingerprint)).size(12),
-                text(format!("{}: {}", tr(l, "Папка загрузок", "Downloads folder"), self.receive_dir.display())).size(12),
-                rule::horizontal(1),
-                row![
-                    text(tr(l, "Экосистема LIER (локальные мосты)", "LIER Ecosystem (local bridges)")).size(13),
-                    Space::new().width(Fill),
-                    button(text(tr(l, "Обновить", "Refresh")).size(11))
-                        .on_press(Message::RefreshEcosystem)
-                        .style(secondary_btn_style),
-                ]
-                .align_y(Alignment::Center),
-                column(
-                    self.ecosystem_apps
-                        .iter()
-                        .map(|app| {
-                            let badge_color = if app.online { ACCENT_TEAL } else { TEXT_MUTED };
-                            let state_label = if app.online {
-                                format!("ONLINE ({})", app.detail)
-                            } else {
-                                tr(l, "не запущено", "offline").to_string()
-                            };
-                            row![
-                                text(&app.name).size(12),
-                                text(format!(":{}", app.port)).size(12).color(TEXT_MUTED),
-                                Space::new().width(Fill),
-                                text(state_label).size(12).color(badge_color),
-                            ]
-                            .spacing(8)
-                            .align_y(Alignment::Center)
-                            .into()
-                        })
-                        .collect::<Vec<_>>()
-                )
-                .spacing(4),
-            ]
-            .spacing(10),
-        )
-        .padding(18)
-        .width(Fill)
-        .style(surface_card_style)
-        .into()
-    }
-
-    fn view_logs_card(&self, height: f32) -> Element<'_, Message> {
-        let mut log_col =
-            column![text(tr(self.language, "Журнал событий:", "Event log:")).size(13)].spacing(3);
-        for line in &self.logs {
-            log_col = log_col.push(text(line).size(12).color(TEXT_MUTED));
-        }
-        container(column![rule::horizontal(1), scrollable(log_col).height(height)].spacing(6))
-            .padding(10)
-            .width(Fill)
-            .style(surface_card_style)
-            .into()
-    }
-}
-
-fn surface_card_style(_theme: &Theme) -> container::Style {
-    container::Style {
-        background: Some(Background::Color(BG_SURFACE)),
-        border: Border {
-            width: 1.0,
-            color: BORDER_COLOR,
-            radius: 8.0.into(),
         },
-        text_color: Some(TEXT_MAIN),
-        ..container::Style::default()
-    }
-}
-
-fn teal_btn_style(_theme: &Theme, status: button::Status) -> button::Style {
-    let bg = match status {
-        button::Status::Hovered => Color::from_rgb(
-            0x48 as f32 / 255.0,
-            0xD8 as f32 / 255.0,
-            0xCE as f32 / 255.0,
-        ),
-        button::Status::Disabled => BG_ELEVATED,
-        _ => ACCENT_TEAL,
-    };
-    let fg = match status {
-        button::Status::Disabled => TEXT_MUTED,
-        _ => BG_BASE,
-    };
-    button::Style {
-        background: Some(Background::Color(bg)),
-        text_color: fg,
-        border: Border {
-            radius: 6.0.into(),
-            ..Border::default()
-        },
-        ..button::Style::default()
-    }
-}
-
-fn crimson_btn_style(_theme: &Theme, status: button::Status) -> button::Style {
-    let bg = match status {
-        button::Status::Hovered => ACCENT_RED_HOVER,
-        _ => ACCENT_RED,
-    };
-    button::Style {
-        background: Some(Background::Color(bg)),
-        text_color: TEXT_MAIN,
-        border: Border {
-            radius: 6.0.into(),
-            ..Border::default()
-        },
-        ..button::Style::default()
-    }
-}
-
-fn secondary_btn_style(_theme: &Theme, status: button::Status) -> button::Style {
-    let bg = match status {
-        button::Status::Hovered => Color::from_rgb(
-            0x2E as f32 / 255.0,
-            0x30 as f32 / 255.0,
-            0x3A as f32 / 255.0,
-        ),
-        _ => BG_ELEVATED,
-    };
-    button::Style {
-        background: Some(Background::Color(bg)),
-        text_color: TEXT_MAIN,
-        border: Border {
-            width: 1.0,
-            color: BORDER_COLOR,
-            radius: 6.0.into(),
-        },
-        ..button::Style::default()
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn install_windows_sendto() -> std::result::Result<std::path::PathBuf, String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let appdata = std::env::var_os("APPDATA").ok_or_else(|| "APPDATA is not set".to_string())?;
-    let sendto_dir = std::path::PathBuf::from(appdata).join("Microsoft\\Windows\\SendTo");
-    std::fs::create_dir_all(&sendto_dir).map_err(|e| e.to_string())?;
-    let lnk_path = sendto_dir.join("LierSync.lnk");
-
-    let esc = |s: &str| s.replace('\'', "''");
-    let script = format!(
-        "$ws = New-Object -ComObject WScript.Shell; \
-         $s = $ws.CreateShortcut('{}'); \
-         $s.TargetPath = '{}'; \
-         $s.Arguments = '--send'; \
-         $s.WorkingDirectory = '{}'; \
-         $s.Description = 'Send via LierSync'; \
-         $s.Save()",
-        esc(&lnk_path.to_string_lossy()),
-        esc(&exe.to_string_lossy()),
-        esc(&exe
-            .parent()
-            .unwrap_or(std::path::Path::new("."))
-            .to_string_lossy()),
-    );
-
-    let out = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
-        .output()
-        .map_err(|e| e.to_string())?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(stderr.trim().to_string());
-    }
-    Ok(lnk_path)
-}
-
-#[cfg(not(target_os = "windows"))]
-fn install_windows_sendto() -> std::result::Result<std::path::PathBuf, String> {
-    Err("SendTo shortcut is only supported on Windows".to_string())
-}
-
-fn icon<'a>(bytes: &'static [u8], size: f32) -> svg::Svg<'a> {
-    svg(svg::Handle::from_memory(bytes))
-        .width(size)
-        .height(size)
-}
-
-fn tab_button<'a>(
-    label: &'a str,
-    icon_bytes: &'static [u8],
-    tab: ActiveTab,
-    current: ActiveTab,
-) -> Element<'a, Message> {
-    button(
-        row![icon(icon_bytes, 15.0), text(label).size(13)]
-            .spacing(6)
-            .align_y(Alignment::Center),
     )
-    .on_press(Message::SelectTab(tab))
-    .style(if tab == current {
-        teal_btn_style
-    } else {
-        secondary_btn_style
-    })
-    .into()
 }
 
-fn open_in_os(path: &std::path::Path) {
-    #[cfg(target_os = "windows")]
-    {
-        let _ = std::process::Command::new("cmd")
-            .args(["/C", "start", "", &path.to_string_lossy()])
-            .spawn();
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = std::process::Command::new("xdg-open").arg(path).spawn();
-    }
-}
-
-fn reveal_in_os(path: &std::path::Path) {
-    #[cfg(target_os = "windows")]
-    {
-        let _ = std::process::Command::new("explorer")
-            .arg(format!("/select,{}", path.display()))
-            .spawn();
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let target = path.parent().unwrap_or(path);
-        let _ = std::process::Command::new("xdg-open").arg(target).spawn();
-    }
+fn ui_update_stream(handle: &ReceiverHandle<UiUpdate>) -> impl Stream<Item = UiUpdate> + use<> {
+    let rx_arc = Arc::clone(&handle.1);
+    stream::channel(
+        64,
+        move |mut output: iced::futures::channel::mpsc::Sender<UiUpdate>| async move {
+            let mut rx = rx_arc.lock().await;
+            while let Some(upd) = rx.recv().await {
+                if output.send(upd).await.is_err() {
+                    break;
+                }
+            }
+        },
+    )
 }
 
 fn main_window_settings() -> window::Settings {
@@ -3179,73 +2355,57 @@ fn load_window_icon() -> Option<window::Icon> {
     window::icon::from_rgba(rgba.into_raw(), w, h).ok()
 }
 
-fn create_tray_icon(lang: AppLanguage) -> Option<TrayState> {
-    let img = image::load_from_memory(LOGO_PNG).ok()?;
-    let small = img.resize_exact(32, 32, image::imageops::FilterType::Lanczos3);
-    let rgba = small.to_rgba8();
-    let (w, h) = rgba.dimensions();
-    let icon = tray_icon::Icon::from_rgba(rgba.into_raw(), w, h).ok()?;
-
-    let item_open = MenuItem::new(tr(lang, "Открыть LierSync", "Open LierSync"), true, None);
-    let item_push_clip = MenuItem::new(tr(lang, "Отправить буфер", "Send clipboard"), true, None);
-    let item_pull_clip = MenuItem::new(tr(lang, "Получить буфер", "Pull clipboard"), true, None);
-    let item_open_dl = MenuItem::new(
-        tr(
-            lang,
-            "Открыть Загрузки\\LierSync",
-            "Open Downloads\\LierSync",
-        ),
-        true,
-        None,
-    );
-    let item_exit = MenuItem::new(tr(lang, "Выход", "Exit"), true, None);
-
-    let id_open = item_open.id().clone();
-    let id_push_clip = item_push_clip.id().clone();
-    let id_pull_clip = item_pull_clip.id().clone();
-    let id_open_downloads = item_open_dl.id().clone();
-    let id_exit = item_exit.id().clone();
-
-    let menu = Menu::new();
-    let _ = menu.append(&item_open);
-    let _ = menu.append(&PredefinedMenuItem::separator());
-    let _ = menu.append(&item_push_clip);
-    let _ = menu.append(&item_pull_clip);
-    let _ = menu.append(&item_open_dl);
-    let _ = menu.append(&PredefinedMenuItem::separator());
-    let _ = menu.append(&item_exit);
-
-    let tray = TrayIconBuilder::new()
-        .with_tooltip(tr(
-            lang,
-            "LierSync — работает в фоне",
-            "LierSync — running in background",
-        ))
-        .with_icon(icon)
-        .with_menu(Box::new(menu))
-        .with_menu_on_left_click(false)
-        .build()
-        .ok()?;
-
-    Some(TrayState {
-        tray,
-        id_open,
-        id_push_clip,
-        id_pull_clip,
-        id_open_downloads,
-        id_exit,
-        item_open,
-        item_push_clip,
-        item_pull_clip,
-        item_open_dl,
-        item_exit,
-    })
-}
-
 fn main() -> iced::Result {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let has_send_flag = args.iter().any(|a| a == "--send");
+    let cli_paths: Vec<PathBuf> = args
+        .iter()
+        .filter(|a| a.as_str() != "--send" && a.as_str() != "--minimized")
+        .map(PathBuf::from)
+        .filter(|p| p.exists())
+        .collect();
+
+    if (has_send_flag || !cli_paths.is_empty())
+        && try_forward_paths_to_running_instance(LIERSYNC_BRIDGE_PORT, &cli_paths, true)
+    {
+        return Ok(());
+    }
+
     iced::daemon(LierSyncApp::new, LierSyncApp::update, LierSyncApp::view)
         .title(LierSyncApp::title)
         .theme(LierSyncApp::theme)
         .subscription(LierSyncApp::subscription)
         .run()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::i18n::{ConflictChoice, ThemeChoice, conflict_choices, theme_choices};
+    use lier_sync_core::{AppLanguage, AppTheme};
+
+    #[test]
+    fn theme_palette_resolves_dark_light_and_system() {
+        assert!(resolve_palette(AppTheme::Dark, false).is_dark);
+        assert!(!resolve_palette(AppTheme::Light, true).is_dark);
+        assert!(resolve_palette(AppTheme::System, true).is_dark);
+        assert!(!resolve_palette(AppTheme::System, false).is_dark);
+    }
+
+    #[test]
+    fn i18n_theme_and_conflict_choices_display_cleanly() {
+        let themes = theme_choices(AppLanguage::En);
+        assert_eq!(themes.len(), 3);
+        assert_eq!(
+            ThemeChoice(AppTheme::Light, AppLanguage::En).to_string(),
+            "Light"
+        );
+
+        let conflicts = conflict_choices(AppLanguage::Ru);
+        assert_eq!(conflicts.len(), 3);
+        assert_eq!(
+            ConflictChoice(ConflictResolutionPolicy::KeepRemote, AppLanguage::Ru).to_string(),
+            "Брать удалённый"
+        );
+    }
 }

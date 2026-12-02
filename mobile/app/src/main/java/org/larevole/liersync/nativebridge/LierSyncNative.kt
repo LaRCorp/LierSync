@@ -97,6 +97,8 @@ object LierSyncNative {
     external fun pairWithPeerJson(targetAddr: String, pin: String): String
     external fun generatePairingQrPng(addrStr: String, pinStr: String, sizePx: Int): ByteArray
     external fun parsePairingUriJson(rawUri: String): String
+    external fun setPowerSaveMode(enabled: Boolean)
+    external fun triggerDiscovery()
 
     fun parseNodeInfo(raw: String): NodeInfo? = runCatching {
         val obj = JSONObject(raw)

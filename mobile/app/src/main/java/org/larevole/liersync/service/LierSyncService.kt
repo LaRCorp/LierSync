@@ -13,10 +13,15 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Environment
+import android.os.FileObserver
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
@@ -30,11 +35,15 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 import org.json.JSONArray
 import org.json.JSONObject
 import org.larevole.liersync.nativebridge.ChannelItem
@@ -51,6 +60,12 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+
+@Immutable
+data class LogEntry(
+    val id: Long,
+    val text: String
+)
 
 @Immutable
 data class ClipboardRecord(
@@ -102,8 +117,12 @@ object LierSyncState {
     private val _channels = MutableStateFlow<List<ChannelItem>>(emptyList())
     val channels = _channels.asStateFlow()
 
-    private val _logs = MutableStateFlow<List<String>>(emptyList())
+    private val _logs = MutableStateFlow<List<LogEntry>>(emptyList())
     val logs = _logs.asStateFlow()
+    private val nextLogId = AtomicLong(1L)
+
+    private val _ecoBackground = MutableStateFlow(true)
+    val ecoBackground = _ecoBackground.asStateFlow()
 
     private val _transferHistory = MutableStateFlow<List<TransferHistoryItem>>(emptyList())
     val transferHistory = _transferHistory.asStateFlow()
@@ -175,6 +194,17 @@ object LierSyncState {
 
     @Volatile
     var isUiVisible: Boolean = true
+        private set
+
+    @Volatile
+    internal var onWakeNeeded: (() -> Unit)? = null
+
+    fun setUiVisible(visible: Boolean) {
+        if (isUiVisible != visible) {
+            isUiVisible = visible
+            onWakeNeeded?.invoke()
+        }
+    }
 
     @Volatile
     private var configFile: File? = null
@@ -199,6 +229,7 @@ object LierSyncState {
             _relayEndpoint.value = root.optString("relay_endpoint", "")
             _encryptTransport.value = root.optBoolean("encrypt_transport", true)
             _whitelistOnly.value = root.optBoolean("whitelist_only", false)
+            _ecoBackground.value = root.optBoolean("eco_background", true)
             root.optString("pairing_pin").takeIf { it.isNotBlank() }?.let { _pairingPin.value = it }
 
             val tpArr = root.optJSONArray("trusted_peers")
@@ -289,6 +320,7 @@ object LierSyncState {
                 put("relay_endpoint", _relayEndpoint.value)
                 put("encrypt_transport", _encryptTransport.value)
                 put("whitelist_only", _whitelistOnly.value)
+                put("eco_background", _ecoBackground.value)
                 put("pairing_pin", _pairingPin.value)
 
                 val tpArr = JSONArray()
@@ -405,9 +437,23 @@ object LierSyncState {
         saveToDisk()
     }
 
+    fun setEcoBackground(enabled: Boolean) {
+        if (_ecoBackground.value != enabled) {
+            _ecoBackground.value = enabled
+            saveToDisk()
+            onWakeNeeded?.invoke()
+            val l = _language.value
+            addLog(
+                if (enabled) tr(l, "Включён экономичный фон", "Eco background mode enabled")
+                else tr(l, "Включён быстрый фон", "Fast background mode enabled")
+            )
+        }
+    }
+
     fun addLog(msg: String) {
         val ts = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
-        _logs.value = (listOf("[$ts] $msg") + _logs.value).take(150)
+        val entry = LogEntry(nextLogId.getAndIncrement(), "[$ts] $msg")
+        _logs.value = (listOf(entry) + _logs.value).take(150)
     }
 
     fun addTransferRecord(
@@ -520,10 +566,15 @@ class LierSyncService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var multicastLock: WifiManager.MulticastLock? = null
     private var clipboardManager: ClipboardManager? = null
+    private var connectivityManager: ConnectivityManager? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     @Volatile
     private var suppressNextClipChange = false
     private val folderSnapshots = mutableMapOf<String, Map<String, Pair<Long, Long>>>()
+    private val folderObservers = mutableMapOf<String, Pair<String, FileObserver>>()
+    private val dirtyFolders = ConcurrentHashMap.newKeySet<String>()
+    private val wakeChannel = Channel<Unit>(Channel.CONFLATED)
 
     private val clipListener = ClipboardManager.OnPrimaryClipChangedListener {
         if (suppressNextClipChange) {
@@ -549,8 +600,11 @@ class LierSyncService : Service() {
         LierSyncState.onLanguageUpdated = {
             mainHandler.post { startForegroundCompat() }
         }
+        LierSyncState.onWakeNeeded = {
+            wakeChannel.trySend(Unit)
+        }
         startForegroundCompat()
-        updateMulticastLock(true)
+        updateMulticastLock(LierSyncState.isUiVisible)
 
         val lanIps = detectLanIpv4Addresses()
         if (lanIps.isNotEmpty()) {
@@ -578,6 +632,7 @@ class LierSyncService : Service() {
 
         clipboardManager = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
         clipboardManager?.addPrimaryClipChangedListener(clipListener)
+        registerNetworkWatcher()
 
         LierSyncState.setBtDevices(BluetoothSyncManager.listPairedDevices(this))
         BluetoothSyncManager.startServer(
@@ -603,12 +658,24 @@ class LierSyncService : Service() {
         )
 
         scope.launch {
-            var tick = 0
+            var lastPowerSave: Boolean? = null
+            var lastPeerRefreshMs = 0L
+            var lastFallbackSyncMs = 0L
+
             while (isActive) {
                 val activeUi = LierSyncState.isUiVisible
+                val eco = LierSyncState.ecoBackground.value
+                val wantPowerSave = !activeUi && eco
+                if (lastPowerSave != wantPowerSave) {
+                    lastPowerSave = wantPowerSave
+                    LierSyncNative.setPowerSaveMode(wantPowerSave)
+                }
                 updateMulticastLock(activeUi)
 
-                if (activeUi || tick % 3 == 0) {
+                val now = System.currentTimeMillis()
+                val peerIntervalMs = if (activeUi) 1500L else if (eco) 45_000L else 15_000L
+                if (now - lastPeerRefreshMs >= peerIntervalMs) {
+                    lastPeerRefreshMs = now
                     val peers = LierSyncNative.parsePeers(LierSyncNative.getPeersJson())
                     LierSyncState.setPeers(peers)
                 }
@@ -654,12 +721,33 @@ class LierSyncService : Service() {
                 }
 
                 val folders = LierSyncState.sharedFolders.value
-                if (folders.isNotEmpty() && tick % 3 == 0) {
-                    checkFolderChanges(folders)
-                }
-                if (folders.any { it.autoSync } && tick % 4 == 0) {
-                    for (folder in folders) {
-                        if (folder.autoSync) {
+                syncFolderObservers(folders)
+
+                val triggeredByFs = dirtyFolders.isNotEmpty()
+                val fallbackIntervalMs = if (wantPowerSave) 60_000L else 15_000L
+                val fallbackDue = folders.isNotEmpty() && (now - lastFallbackSyncMs >= fallbackIntervalMs)
+
+                if (triggeredByFs || fallbackDue) {
+                    if (triggeredByFs) {
+                        // Brief debounce for burst file writes before hashing/syncing
+                        delay(450L)
+                    }
+                    val dirtyCopy = dirtyFolders.toSet()
+                    dirtyFolders.clear()
+                    if (fallbackDue) {
+                        lastFallbackSyncMs = System.currentTimeMillis()
+                    }
+                    val changedToCheck = if (fallbackDue) folders else folders.filter { it.id in dirtyCopy }
+                    if (changedToCheck.isNotEmpty()) {
+                        checkFolderChanges(changedToCheck)
+                    }
+                    if (hasLocalOrRelayNetwork()) {
+                        val toSync = if (fallbackDue) {
+                            folders.filter { it.autoSync }
+                        } else {
+                            folders.filter { it.autoSync && it.id in dirtyCopy }
+                        }
+                        for (folder in toSync) {
                             val res = runFolderSyncWithSaf(applicationContext, folder)
                             val obj = runCatching { JSONObject(res) }.getOrNull()
                             if (obj?.optBoolean("ok") == true) {
@@ -680,8 +768,11 @@ class LierSyncService : Service() {
                         }
                     }
                 }
-                tick++
-                delay(if (activeUi) 1000L else 3500L)
+
+                val waitMs = if (activeUi) 1500L else if (eco) 6000L else 2500L
+                withTimeoutOrNull(waitMs) {
+                    wakeChannel.receive()
+                }
             }
         }
     }
@@ -695,11 +786,119 @@ class LierSyncService : Service() {
     }
 
     override fun onDestroy() {
+        LierSyncState.onWakeNeeded = null
+        LierSyncState.onLanguageUpdated = null
         clipboardManager?.removePrimaryClipChangedListener(clipListener)
+        unregisterNetworkWatcher()
+        stopAllFolderObservers()
         BluetoothSyncManager.stopServer()
         updateMulticastLock(false)
         scope.cancel()
         super.onDestroy()
+    }
+
+    private fun registerNetworkWatcher() {
+        runCatching {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+            connectivityManager = cm
+            val cb = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    refreshNetworkAddresses()
+                }
+
+                override fun onLinkPropertiesChanged(network: Network, linkProperties: android.net.LinkProperties) {
+                    refreshNetworkAddresses()
+                }
+
+                override fun onLost(network: Network) {
+                    refreshNetworkAddresses()
+                }
+            }
+            networkCallback = cb
+            val req = NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .build()
+            cm.registerNetworkCallback(req, cb)
+        }
+    }
+
+    private fun unregisterNetworkWatcher() {
+        runCatching {
+            val cb = networkCallback ?: return
+            connectivityManager?.unregisterNetworkCallback(cb)
+            networkCallback = null
+        }
+    }
+
+    private fun refreshNetworkAddresses() {
+        scope.launch {
+            val lanIps = detectLanIpv4Addresses()
+            LierSyncNative.setExtraLanIpsJson(JSONArray(lanIps).toString())
+            val curr = LierSyncState.nodeInfo.value
+            if (curr != null) {
+                LierSyncState.setNodeInfo(curr.copy(localIps = lanIps.ifEmpty { curr.localIps }))
+            }
+            if (lanIps.isNotEmpty()) {
+                LierSyncNative.triggerDiscovery()
+                wakeChannel.trySend(Unit)
+            }
+        }
+    }
+
+    private fun hasLocalOrRelayNetwork(): Boolean {
+        if (LierSyncState.relayEndpoint.value.isNotBlank()) return true
+        if (LierSyncState.peers.value.isNotEmpty()) return true
+        if (LierSyncState.targetAddr.value.startsWith("127.0.0.1")) return true
+        val cm = connectivityManager ?: (getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager)
+        val active = cm?.activeNetwork ?: return true
+        val caps = cm.getNetworkCapabilities(active) ?: return true
+        return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ||
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+    }
+
+    private fun syncFolderObservers(folders: List<MobileSharedFolder>) {
+        val activeIds = folders.map { it.id }.toSet()
+        val toRemove = folderObservers.keys.filter { it !in activeIds }
+        for (id in toRemove) {
+            folderObservers.remove(id)?.second?.stopWatching()
+        }
+        for (folder in folders) {
+            val existing = folderObservers[folder.id]
+            if (existing != null && existing.first == folder.dirPath) continue
+            existing?.second?.stopWatching()
+            val dir = File(folder.dirPath).apply { mkdirs() }
+            val mask = FileObserver.CLOSE_WRITE or FileObserver.CREATE or
+                FileObserver.DELETE or FileObserver.MOVED_FROM or FileObserver.MOVED_TO
+            val fid = folder.id
+            val observer = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                object : FileObserver(dir, mask) {
+                    override fun onEvent(event: Int, path: String?) {
+                        if (path != null && (path.contains(".sync-conflict-") || path.startsWith(".liersync"))) return
+                        dirtyFolders.add(fid)
+                        wakeChannel.trySend(Unit)
+                    }
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                object : FileObserver(dir.absolutePath, mask) {
+                    override fun onEvent(event: Int, path: String?) {
+                        if (path != null && (path.contains(".sync-conflict-") || path.startsWith(".liersync"))) return
+                        dirtyFolders.add(fid)
+                        wakeChannel.trySend(Unit)
+                    }
+                }
+            }
+            runCatching { observer.startWatching() }
+            folderObservers[fid] = folder.dirPath to observer
+        }
+    }
+
+    private fun stopAllFolderObservers() {
+        for ((_, pair) in folderObservers) {
+            runCatching { pair.second.stopWatching() }
+        }
+        folderObservers.clear()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null

@@ -29,22 +29,27 @@ use lier_sync_core::{
     AppConfig, ClipboardGuard, ConflictResolutionPolicy, CoreEvent, DEFAULT_P2P_PORT,
     DeviceIdentity, DiscoveryService, EcosystemBridgeContext, EcosystemBridgeEvent,
     IGNORE_FILE_NAME, IgnoreRules, LIERSYNC_BRIDGE_PORT, RemoteClipboardPayload, SecurityManager,
-    SecurityPolicy, ServerOptions, SharedFolderConfig, SharedFolderRegistry, SyncDirection,
-    TransferControl, TransferDirection, TransferRecord, build_pairing_uri,
-    compare_folder_with_peer, detect_local_ipv4s, fetch_clipboard_payload_from_peer,
-    generate_qr_png, get_clipboard_image_png, get_clipboard_text, list_paired_bluetooth_devices,
-    pair_with_peer, ping_peer, probe_channels_for_lang, probe_ecosystem_apps, select_active_medium,
-    send_bluetooth_clipboard_image, send_bluetooth_clipboard_text, send_bluetooth_quick_batch,
-    send_clipboard_image_png, send_clipboard_text, send_quick_batch_controlled,
-    set_clipboard_image_png, set_clipboard_text, spawn_folder_watcher, start_bluetooth_server,
-    start_ecosystem_bridge, start_p2p_server_with_options, sync_folder_with_policy,
+    SecurityPolicy, ServerOptions, SharedFolderConfig, SharedFolderRegistry, SyncCheckpoint,
+    SyncDirection, SyncPreset, SyncResumeTarget, TransferControl, TransferDirection,
+    TransferRecord, FtpServerEvent, apply_preset, build_pairing_uri, compare_folder_with_peer,
+    compare_folders_ftp, compare_folders_local_smart, compare_folders_mtp, compare_folders_remote,
+    detect_local_ipv4s, execute_sync_resumable, fetch_clipboard_payload_from_peer,
+    generate_qr_png, get_clipboard_image_png, get_clipboard_text, list_mtp_devices,
+    list_paired_bluetooth_devices, pair_with_peer, ping_peer, probe_channels_for_lang,
+    probe_ecosystem_apps, select_active_medium, send_bluetooth_clipboard_image,
+    send_bluetooth_clipboard_text, send_bluetooth_quick_batch, send_clipboard_image_png,
+    send_clipboard_text, send_quick_batch_controlled, set_clipboard_image_png, set_clipboard_text,
+    spawn_folder_watcher, start_bluetooth_server, start_ecosystem_bridge,
+    start_ftp_server_with_events, start_p2p_server_with_options, sync_folder_with_policy,
     try_forward_paths_to_running_instance,
 };
 use state::{
-    ActiveTab, LierSyncApp, LocalClipboardPreview, Message, PendingIncomingOffer, ReceiverHandle,
-    SharedFolderItem, ToastItem, ToastKind, UiUpdate,
+    ActiveTab, FolderSyncBatchOp, FolderSyncFilter, FolderSyncTargetMode, LierSyncApp,
+    LocalClipboardPreview, Message, PendingIncomingOffer, ReceiverHandle, SharedFolderItem,
+    ToastItem, ToastKind, UiUpdate, apply_batch_op_to_item, cycle_sync_action,
+    filtered_folder_sync_items, item_matches_category, resolve_conflict_action, set_item_enabled,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -309,6 +314,9 @@ impl LierSyncApp {
             .filter(|p| p.exists())
             .collect();
 
+        let default_ftp_root = receive_dir.display().to_string();
+        let saved_cp = SyncCheckpoint::load(&Self::folder_sync_checkpoint_path())
+            .filter(|c| c.remaining_count() > 0);
         let mut app = Self {
             rt,
             main_window,
@@ -365,6 +373,48 @@ impl LierSyncApp {
             new_folder_remote: default_manual,
             new_folder_direction: SyncDirection::Bidirectional,
             folder_registry,
+            folder_sync_left: String::new(),
+            folder_sync_target_mode: FolderSyncTargetMode::Local,
+            folder_sync_right_local: String::new(),
+            folder_sync_remote_path: "default".to_string(),
+            folder_sync_ftp_host: "192.168.43.1".to_string(),
+            folder_sync_ftp_port: "2121".to_string(),
+            folder_sync_ftp_user: String::new(),
+            folder_sync_ftp_pass: String::new(),
+            folder_sync_ftp_path: "/".to_string(),
+            folder_sync_mtp_devices: list_mtp_devices().unwrap_or_default(),
+            folder_sync_mtp_selected_idx: Some(0),
+            folder_sync_mtp_path: String::new(),
+            folder_sync_compute_hash: false,
+            folder_sync_preset: SyncPreset::TwoWay,
+            folder_sync_search: String::new(),
+            folder_sync_filter: FolderSyncFilter::All,
+            folder_sync_dir_filter: String::new(),
+            folder_sync_ext_filter: String::new(),
+            folder_sync_visible_limit: 250,
+            folder_sync_selected: HashSet::new(),
+            folder_sync_last_clicked: None,
+            folder_sync_saved_actions: HashMap::new(),
+            current_modifiers: iced::keyboard::Modifiers::default(),
+            folder_sync_result: None,
+            folder_sync_comparing: false,
+            folder_sync_running: false,
+            folder_sync_paused: false,
+            folder_sync_progress: None,
+            folder_sync_started_at: None,
+            folder_sync_status: String::new(),
+            folder_sync_control: None,
+            folder_sync_saved_checkpoint: saved_cp,
+            folder_sync_conflicts_modal: false,
+            folder_sync_confirm_delete_modal: false,
+            remote_activity_banner: None,
+            ftp_server_port: "2121".to_string(),
+            ftp_server_root: default_ftp_root,
+            ftp_server_user: String::new(),
+            ftp_server_pass: String::new(),
+            ftp_server_read_only: false,
+            ftp_server_handle: None,
+            ftp_server_url: String::new(),
             auto_clipboard: saved_cfg.auto_clipboard,
             auto_clipboard_flag,
             clipboard_targets,
@@ -405,7 +455,7 @@ impl LierSyncApp {
     }
 
     fn title(&self, _window: window::Id) -> String {
-        format!("LierSync v1.3 — {}", self.local_addr_label)
+        format!("LierSync v1.4 — {}", self.local_addr_label)
     }
 
     fn theme(&self, _window: window::Id) -> Theme {
@@ -427,6 +477,9 @@ impl LierSyncApp {
             }
             iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, modifiers, .. }) => {
                 Some(Message::KeyPressed(key, modifiers))
+            }
+            iced::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(modifiers)) => {
+                Some(Message::ModifiersChanged(modifiers))
             }
             _ => None,
         });
@@ -723,6 +776,48 @@ impl LierSyncApp {
             }
             CoreEvent::SyncActivity { folder_id, message } => {
                 self.push_log(format!("[{folder_id}] {message}"));
+                self.remote_activity_banner = Some(format!("[{folder_id}] {message}"));
+            }
+            CoreEvent::TransferActivity {
+                peer,
+                direction,
+                rel_path,
+                bytes,
+                total_bytes,
+                completed,
+            } => {
+                let l = self.language;
+                let arrow = match direction.as_str() {
+                    "in" => tr(l, "Приём <-", "Receiving <-"),
+                    "out" => tr(l, "Отдача ->", "Sending ->"),
+                    "del" => tr(l, "Удалено", "Deleted"),
+                    "move" => tr(l, "Перемещено", "Moved"),
+                    _ => direction.as_str(),
+                };
+                if completed {
+                    let msg = if total_bytes > 0 {
+                        format!(
+                            "P2P ({peer}): {arrow} {rel_path} ({})",
+                            format_bytes(total_bytes, l)
+                        )
+                    } else {
+                        format!("P2P ({peer}): {arrow} {rel_path}")
+                    };
+                    self.remote_activity_banner = Some(msg.clone());
+                    self.push_log(msg);
+                } else {
+                    let size_txt = if total_bytes > 0 {
+                        format!(
+                            "{}/{}",
+                            format_bytes(bytes, l),
+                            format_bytes(total_bytes, l)
+                        )
+                    } else {
+                        format_bytes(bytes, l)
+                    };
+                    self.remote_activity_banner =
+                        Some(format!("P2P ({peer}): {arrow} {rel_path} ({size_txt})"));
+                }
             }
             CoreEvent::PeerPaired(peer) => {
                 self.save_config();
@@ -888,8 +983,8 @@ impl LierSyncApp {
                         added += 1;
                     }
                 }
-                self.tab = ActiveTab::QuickSend;
                 if added > 0 {
+                    self.tab = ActiveTab::QuickSend;
                     let msg = format!(
                         "{}: {added}",
                         tr(
@@ -913,6 +1008,196 @@ impl LierSyncApp {
             UiUpdate::TrayPullClipboard => return Task::done(Message::PullClipboardNow),
             UiUpdate::TrayOpenDownloads => return Task::done(Message::OpenDownloadsFolder),
             UiUpdate::TrayExit => return Task::done(Message::ExitApp),
+            UiUpdate::FolderSyncCompared(res) => {
+                self.folder_sync_comparing = false;
+                self.folder_sync_control = None;
+                let l = self.language;
+                match res {
+                    Ok(mut cmp) => {
+                        apply_preset(&mut cmp, self.folder_sync_preset);
+                        let counts = cmp.counts();
+                        let msg = format!(
+                            "{}: {} {} ({} {})",
+                            tr(l, "Сравнение завершено", "Compare complete"),
+                            cmp.items.len(),
+                            tr(l, "файлов", "files"),
+                            counts.actionable,
+                            tr(l, "к синхронизации", "to sync"),
+                        );
+                        self.folder_sync_status = msg.clone();
+                        self.folder_sync_result = Some(cmp);
+                        self.folder_sync_selected.clear();
+                        self.folder_sync_last_clicked = None;
+                        self.folder_sync_saved_actions.clear();
+                        self.folder_sync_visible_limit = 250;
+                        self.push_log(msg.clone());
+                        self.push_toast(msg, ToastKind::Success);
+                    }
+                    Err(e) => {
+                        let msg = format!("{}: {e}", tr(l, "Ошибка сравнения", "Compare failed"));
+                        self.folder_sync_status = msg.clone();
+                        self.push_log(msg.clone());
+                        self.push_toast(msg, ToastKind::Error);
+                    }
+                }
+            }
+            UiUpdate::FolderSyncProgress(prog) => {
+                self.folder_sync_progress = Some(prog);
+            }
+            UiUpdate::FolderSyncFinished(res) => {
+                self.folder_sync_running = false;
+                self.folder_sync_paused = false;
+                self.folder_sync_progress = None;
+                self.folder_sync_started_at = None;
+                self.folder_sync_control = None;
+                self.folder_sync_saved_checkpoint =
+                    SyncCheckpoint::load(&Self::folder_sync_checkpoint_path())
+                        .filter(|c| c.remaining_count() > 0);
+                let l = self.language;
+                match res {
+                    Ok(rep) => {
+                        let msg = format!(
+                            "{}: -> {} | <- {} | => {} | {} {} | {} {}",
+                            tr(l, "Синхронизация завершена", "Folder sync finished"),
+                            rep.copied_left_to_right,
+                            rep.copied_right_to_left,
+                            rep.moved_right,
+                            tr(l, "удал.", "del"),
+                            rep.deleted_left + rep.deleted_right,
+                            tr(l, "конфл. оба:", "kept both:"),
+                            rep.conflicts_kept_both,
+                        );
+                        self.folder_sync_status = msg.clone();
+                        self.push_log(msg.clone());
+                        self.push_toast(msg, ToastKind::Success);
+                        // Automatically refresh comparison so the user sees updated identical items
+                        return Task::done(Message::FolderSyncCompare);
+                    }
+                    Err(e) => {
+                        let msg = format!(
+                            "{}: {e}",
+                            tr(l, "Синхронизация остановлена", "Folder sync stopped")
+                        );
+                        self.folder_sync_status = msg.clone();
+                        self.push_log(msg.clone());
+                        self.push_toast(msg, ToastKind::Warning);
+                    }
+                }
+            }
+            UiUpdate::MtpDevices(res) => {
+                let l = self.language;
+                match res {
+                    Ok(devs) => {
+                        let count = devs.len();
+                        self.folder_sync_mtp_devices = devs;
+                        if count == 0 {
+                            self.folder_sync_mtp_selected_idx = None;
+                        } else if self.folder_sync_mtp_selected_idx.is_none_or(|i| i >= count) {
+                            self.folder_sync_mtp_selected_idx = Some(0);
+                        }
+                        self.push_log(format!(
+                            "{}: {count}",
+                            tr(l, "Найдено USB MTP устройств", "Found USB MTP devices")
+                        ));
+                    }
+                    Err(e) => {
+                        self.push_toast(
+                            format!("{}: {e}", tr(l, "Ошибка MTP", "MTP error")),
+                            ToastKind::Error,
+                        );
+                    }
+                }
+            }
+            UiUpdate::FtpServerStarted(res) => {
+                let l = self.language;
+                match res {
+                    Ok((handle, url)) => {
+                        let msg = format!(
+                            "{}: {url}",
+                            tr(l, "FTP-сервер запущен", "FTP server started")
+                        );
+                        self.ftp_server_handle = Some(handle);
+                        self.ftp_server_url = url;
+                        self.push_log(msg.clone());
+                        self.push_toast(msg, ToastKind::Success);
+                    }
+                    Err(e) => {
+                        let msg =
+                            format!("{}: {e}", tr(l, "Ошибка запуска FTP", "FTP server error"));
+                        self.push_log(msg.clone());
+                        self.push_toast(msg, ToastKind::Error);
+                    }
+                }
+            }
+            UiUpdate::FtpServerActivity(ev) => {
+                let l = self.language;
+                match ev {
+                    FtpServerEvent::ClientConnected { peer } => {
+                        let msg = format!(
+                            "FTP: {} {peer}",
+                            tr(l, "подключился клиент", "client connected")
+                        );
+                        self.remote_activity_banner = Some(msg.clone());
+                        self.push_log(msg);
+                    }
+                    FtpServerEvent::TransferProgress {
+                        peer,
+                        op,
+                        rel_path,
+                        bytes,
+                        total_bytes,
+                    } => {
+                        let arrow = if op == "in" {
+                            tr(l, "Загрузка <-", "Upload <-")
+                        } else {
+                            tr(l, "Скачивание ->", "Download ->")
+                        };
+                        let sz = if total_bytes > 0 {
+                            format!(
+                                "{}/{}",
+                                format_bytes(bytes, l),
+                                format_bytes(total_bytes, l)
+                            )
+                        } else {
+                            format_bytes(bytes, l)
+                        };
+                        self.remote_activity_banner =
+                            Some(format!("FTP ({peer}): {arrow} {rel_path} ({sz})"));
+                    }
+                    FtpServerEvent::TransferCompleted {
+                        peer,
+                        op,
+                        rel_path,
+                        bytes,
+                    } => {
+                        let arrow = match op.as_str() {
+                            "in" => tr(l, "Принят <-", "Received <-"),
+                            "out" => tr(l, "Отдан ->", "Sent ->"),
+                            "del" => tr(l, "Удалён", "Deleted"),
+                            "move" => tr(l, "Перемещён", "Moved"),
+                            _ => op.as_str(),
+                        };
+                        let msg = if bytes > 0 {
+                            format!(
+                                "FTP ({peer}): {arrow} {rel_path} ({})",
+                                format_bytes(bytes, l)
+                            )
+                        } else {
+                            format!("FTP ({peer}): {arrow} {rel_path}")
+                        };
+                        self.remote_activity_banner = Some(msg.clone());
+                        self.push_log(msg);
+                    }
+                    FtpServerEvent::ClientDisconnected { peer } => {
+                        let msg = format!(
+                            "FTP: {} {peer}",
+                            tr(l, "клиент отключился", "client disconnected")
+                        );
+                        self.remote_activity_banner = Some(msg.clone());
+                        self.push_log(msg);
+                    }
+                }
+            }
         }
         Task::none()
     }
@@ -929,8 +1214,11 @@ impl LierSyncApp {
                 Task::none()
             }
             Message::KeyPressed(key, modifiers) => {
+                self.current_modifiers = modifiers;
                 if matches!(key, Key::Named(key::Named::Escape)) {
                     self.drag_hovering = false;
+                    self.folder_sync_conflicts_modal = false;
+                    self.folder_sync_confirm_delete_modal = false;
                     self.toasts.clear();
                     return Task::none();
                 }
@@ -938,11 +1226,12 @@ impl LierSyncApp {
                     match key {
                         Key::Character(ref c) => match c.as_str() {
                             "1" => return Task::done(Message::SelectTab(ActiveTab::QuickSend)),
-                            "2" => return Task::done(Message::SelectTab(ActiveTab::SyncFolders)),
-                            "3" => return Task::done(Message::SelectTab(ActiveTab::Clipboard)),
-                            "4" => return Task::done(Message::SelectTab(ActiveTab::Channels)),
-                            "5" => return Task::done(Message::SelectTab(ActiveTab::Settings)),
-                            "6" => return Task::done(Message::SelectTab(ActiveTab::About)),
+                            "2" => return Task::done(Message::SelectTab(ActiveTab::FolderSync)),
+                            "3" => return Task::done(Message::SelectTab(ActiveTab::SyncFolders)),
+                            "4" => return Task::done(Message::SelectTab(ActiveTab::Clipboard)),
+                            "5" => return Task::done(Message::SelectTab(ActiveTab::Channels)),
+                            "6" => return Task::done(Message::SelectTab(ActiveTab::Settings)),
+                            "7" => return Task::done(Message::SelectTab(ActiveTab::About)),
                             "v" | "V" => {
                                 if let Ok(txt) = get_clipboard_text() {
                                     let trimmed = txt.trim().trim_matches('"');
@@ -973,6 +1262,10 @@ impl LierSyncApp {
                         _ => {}
                     }
                 }
+                Task::none()
+            }
+            Message::ModifiersChanged(modifiers) => {
+                self.current_modifiers = modifiers;
                 Task::none()
             }
             Message::WindowCloseRequested(id) => {
@@ -2077,6 +2370,109 @@ impl LierSyncApp {
                 }
                 Task::none()
             }
+            Message::FtpServerPortChanged(s) => {
+                self.ftp_server_port = s;
+                Task::none()
+            }
+            Message::FtpServerRootChanged(s) => {
+                self.ftp_server_root = s;
+                Task::none()
+            }
+            Message::PickFtpServerRoot => Task::perform(
+                async { rfd::FileDialog::new().pick_folder() },
+                Message::FtpServerRootPicked,
+            ),
+            Message::FtpServerRootPicked(Some(dir)) => {
+                self.ftp_server_root = dir.display().to_string();
+                Task::none()
+            }
+            Message::FtpServerRootPicked(None) => Task::none(),
+            Message::FtpServerUserChanged(s) => {
+                self.ftp_server_user = s;
+                Task::none()
+            }
+            Message::FtpServerPassChanged(s) => {
+                self.ftp_server_pass = s;
+                Task::none()
+            }
+            Message::FtpServerToggleReadOnly(v) => {
+                self.ftp_server_read_only = v;
+                Task::none()
+            }
+            Message::FtpServerToggleStart => {
+                let l = self.language;
+                if let Some(handle) = self.ftp_server_handle.take() {
+                    handle.stop();
+                    self.ftp_server_url.clear();
+                    let msg = tr(l, "FTP-сервер остановлен", "FTP server stopped").to_string();
+                    self.push_log(msg.clone());
+                    self.push_toast(msg, ToastKind::Info);
+                    return Task::none();
+                }
+                let Ok(port) = self.ftp_server_port.trim().parse::<u16>() else {
+                    self.push_toast(
+                        tr(l, "Укажите корректный порт FTP", "Enter valid FTP port").to_string(),
+                        ToastKind::Warning,
+                    );
+                    return Task::none();
+                };
+                let root_raw = self.ftp_server_root.trim().to_string();
+                let root_dir = if root_raw.is_empty() {
+                    self.receive_dir.clone()
+                } else {
+                    PathBuf::from(root_raw)
+                };
+                let username = self.ftp_server_user.trim().to_string();
+                let password = self.ftp_server_pass.clone();
+                let read_only = self.ftp_server_read_only;
+                let ui_tx = self.ui_tx.clone();
+
+                self.rt.spawn(async move {
+                    let (ftp_tx, mut ftp_rx) = tokio::sync::mpsc::channel(128);
+                    let ui_ev = ui_tx.clone();
+                    tokio::spawn(async move {
+                        while let Some(ev) = ftp_rx.recv().await {
+                            let _ = ui_ev.send(UiUpdate::FtpServerActivity(ev)).await;
+                        }
+                    });
+                    let res = start_ftp_server_with_events(
+                        lier_sync_core::FtpServerConfig {
+                            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port),
+                            root_dir,
+                            username,
+                            password,
+                            read_only,
+                        },
+                        Some(ftp_tx),
+                    )
+                    .await
+                    .map(|h| {
+                        let actual_port = h.addr().port();
+                        let ip = detect_local_ipv4s()
+                            .into_iter()
+                            .next()
+                            .unwrap_or(Ipv4Addr::LOCALHOST);
+                        let url = format!("ftp://{ip}:{actual_port}");
+                        (h, url)
+                    })
+                    .map_err(|e| e.to_string());
+                    let _ = ui_tx.send(UiUpdate::FtpServerStarted(res)).await;
+                });
+                Task::none()
+            }
+            Message::CopyFtpServerUrl => {
+                if !self.ftp_server_url.is_empty()
+                    && set_clipboard_text(&self.ftp_server_url).is_ok()
+                {
+                    let msg = format!(
+                        "{}: {}",
+                        tr(self.language, "Скопирован URL", "Copied URL"),
+                        self.ftp_server_url
+                    );
+                    self.push_toast(msg, ToastKind::Info);
+                }
+                Task::none()
+            }
             Message::RemoveSendToShortcut => Task::perform(
                 async { uninstall_windows_sendto() },
                 Message::SendToRemoveResult,
@@ -2106,6 +2502,634 @@ impl LierSyncApp {
                 }
                 Task::none()
             }
+            Message::FolderSyncLeftChanged(s) => {
+                self.folder_sync_left = s;
+                Task::none()
+            }
+            Message::PickFolderSyncLeft => Task::perform(
+                async { rfd::FileDialog::new().pick_folder() },
+                Message::FolderSyncLeftPicked,
+            ),
+            Message::FolderSyncLeftPicked(Some(dir)) => {
+                self.folder_sync_left = dir.display().to_string();
+                Task::none()
+            }
+            Message::FolderSyncLeftPicked(None) => Task::none(),
+            Message::FolderSyncTargetModeChanged(mode) => {
+                self.folder_sync_target_mode = mode;
+                self.folder_sync_result = None;
+                if mode == FolderSyncTargetMode::Mtp {
+                    return Task::done(Message::FolderSyncMtpRefresh);
+                }
+                Task::none()
+            }
+            Message::FolderSyncRightLocalChanged(s) => {
+                self.folder_sync_right_local = s;
+                Task::none()
+            }
+            Message::PickFolderSyncRightLocal => Task::perform(
+                async { rfd::FileDialog::new().pick_folder() },
+                Message::FolderSyncRightLocalPicked,
+            ),
+            Message::FolderSyncRightLocalPicked(Some(dir)) => {
+                self.folder_sync_right_local = dir.display().to_string();
+                Task::none()
+            }
+            Message::FolderSyncRightLocalPicked(None) => Task::none(),
+            Message::FolderSyncRemotePathChanged(s) => {
+                self.folder_sync_remote_path = s;
+                Task::none()
+            }
+            Message::FolderSyncFtpHostChanged(s) => {
+                self.folder_sync_ftp_host = s;
+                Task::none()
+            }
+            Message::FolderSyncFtpPortChanged(s) => {
+                self.folder_sync_ftp_port = s;
+                Task::none()
+            }
+            Message::FolderSyncFtpUserChanged(s) => {
+                self.folder_sync_ftp_user = s;
+                Task::none()
+            }
+            Message::FolderSyncFtpPassChanged(s) => {
+                self.folder_sync_ftp_pass = s;
+                Task::none()
+            }
+            Message::FolderSyncFtpPathChanged(s) => {
+                self.folder_sync_ftp_path = s;
+                Task::none()
+            }
+            Message::FolderSyncMtpRefresh => {
+                let ui_tx = self.ui_tx.clone();
+                self.rt.spawn(async move {
+                    let res = tokio::task::spawn_blocking(list_mtp_devices)
+                        .await
+                        .unwrap_or_else(|e| Err(lier_sync_core::LierError::Protocol(e.to_string())))
+                        .map_err(|e| e.to_string());
+                    let _ = ui_tx.send(UiUpdate::MtpDevices(res)).await;
+                });
+                Task::none()
+            }
+            Message::FolderSyncMtpSelectDevice(idx) => {
+                self.folder_sync_mtp_selected_idx = Some(idx);
+                Task::none()
+            }
+            Message::FolderSyncMtpPathChanged(s) => {
+                self.folder_sync_mtp_path = s;
+                Task::none()
+            }
+            Message::FolderSyncToggleHash(v) => {
+                self.folder_sync_compute_hash = v;
+                Task::none()
+            }
+            Message::FolderSyncCompare => {
+                if self.folder_sync_comparing || self.folder_sync_running {
+                    return Task::none();
+                }
+                let l = self.language;
+                let left_raw = self.folder_sync_left.trim().to_string();
+                if left_raw.is_empty() {
+                    self.push_toast(
+                        tr(l, "Укажите левую папку", "Specify left folder").to_string(),
+                        ToastKind::Warning,
+                    );
+                    return Task::none();
+                }
+                let left_dir = PathBuf::from(&left_raw);
+                if !left_dir.is_dir() {
+                    self.push_toast(
+                        tr(l, "Левая папка не найдена", "Left folder not found").to_string(),
+                        ToastKind::Error,
+                    );
+                    return Task::none();
+                }
+
+                let compute_hash = self.folder_sync_compute_hash;
+                let preset = self.folder_sync_preset;
+                let ui_tx = self.ui_tx.clone();
+                let ctrl = TransferControl::new();
+
+                match self.folder_sync_target_mode {
+                    FolderSyncTargetMode::Local => {
+                        let right_raw = self.folder_sync_right_local.trim().to_string();
+                        if right_raw.is_empty() {
+                            self.push_toast(
+                                tr(l, "Укажите правую папку", "Specify right folder").to_string(),
+                                ToastKind::Warning,
+                            );
+                            return Task::none();
+                        }
+                        let right_dir = PathBuf::from(&right_raw);
+                        if left_dir == right_dir {
+                            self.push_toast(
+                                tr(
+                                    l,
+                                    "Левая и правая папки совпадают",
+                                    "Left and right folders are identical paths",
+                                )
+                                .to_string(),
+                                ToastKind::Warning,
+                            );
+                            return Task::none();
+                        }
+                        self.folder_sync_comparing = true;
+                        self.folder_sync_control = Some(ctrl.clone());
+                        self.folder_sync_status = tr(
+                            l,
+                            "Сканирование локальных папок...",
+                            "Scanning local folders...",
+                        )
+                        .to_string();
+
+                        self.rt.spawn(async move {
+                            let res = tokio::task::spawn_blocking(move || {
+                                if ctrl.is_cancelled() {
+                                    return Err(tr(l, "Отменено", "Cancelled").to_string());
+                                }
+                                compare_folders_local_smart(
+                                    &left_dir,
+                                    &right_dir,
+                                    compute_hash,
+                                    preset,
+                                )
+                                .map_err(|e| e.to_string())
+                            })
+                            .await
+                            .unwrap_or_else(|e| Err(e.to_string()));
+                            let _ = ui_tx.send(UiUpdate::FolderSyncCompared(res)).await;
+                        });
+                    }
+                    FolderSyncTargetMode::Remote => {
+                        let Some(addr) = self.target_addr() else {
+                            self.push_toast(
+                                tr(l, "Сначала выберите пир", "Select a peer first").to_string(),
+                                ToastKind::Warning,
+                            );
+                            return Task::none();
+                        };
+                        let remote_dir = self.folder_sync_remote_path.trim().to_string();
+                        if remote_dir.is_empty() {
+                            self.push_toast(
+                                tr(
+                                    l,
+                                    "Укажите путь или ID папки на пире",
+                                    "Specify remote folder ID or path",
+                                )
+                                .to_string(),
+                                ToastKind::Warning,
+                            );
+                            return Task::none();
+                        }
+                        self.folder_sync_comparing = true;
+                        self.folder_sync_control = Some(ctrl);
+                        self.folder_sync_status = tr(
+                            l,
+                            "Сравнение с удалённым пиром...",
+                            "Comparing with remote peer...",
+                        )
+                        .to_string();
+                        let identity = self.identity.clone();
+                        self.rt.spawn(async move {
+                            let res = compare_folders_remote(
+                                addr,
+                                &identity,
+                                &left_dir,
+                                &remote_dir,
+                                compute_hash,
+                                preset,
+                            )
+                            .await
+                            .map_err(|e| e.to_string());
+                            let _ = ui_tx.send(UiUpdate::FolderSyncCompared(res)).await;
+                        });
+                    }
+                    FolderSyncTargetMode::Ftp => {
+                        let Ok(cfg) = self.build_ftp_config() else {
+                            self.push_toast(
+                                tr(
+                                    l,
+                                    "Укажите корректный FTP хост и порт",
+                                    "Enter valid FTP host and port",
+                                )
+                                .to_string(),
+                                ToastKind::Warning,
+                            );
+                            return Task::none();
+                        };
+                        self.folder_sync_comparing = true;
+                        self.folder_sync_control = Some(ctrl);
+                        self.folder_sync_status = tr(
+                            l,
+                            "Сравнение с FTP сервером...",
+                            "Comparing with FTP server...",
+                        )
+                        .to_string();
+                        self.rt.spawn(async move {
+                            let res = compare_folders_ftp(&left_dir, &cfg, compute_hash, preset)
+                                .await
+                                .map_err(|e| e.to_string());
+                            let _ = ui_tx.send(UiUpdate::FolderSyncCompared(res)).await;
+                        });
+                    }
+                    FolderSyncTargetMode::Mtp => {
+                        let Some(dev) = self
+                            .folder_sync_mtp_selected_idx
+                            .and_then(|i| self.folder_sync_mtp_devices.get(i))
+                            .cloned()
+                        else {
+                            self.push_toast(
+                                tr(
+                                    l,
+                                    "Выберите USB MTP устройство (нажмите Обновить USB)",
+                                    "Select a USB MTP device (click Refresh USB)",
+                                )
+                                .to_string(),
+                                ToastKind::Warning,
+                            );
+                            return Task::none();
+                        };
+                        let subpath = self.folder_sync_mtp_path.trim().to_string();
+                        self.folder_sync_comparing = true;
+                        self.folder_sync_control = Some(ctrl);
+                        self.folder_sync_status = tr(
+                            l,
+                            "Сканирование USB устройства (MTP)...",
+                            "Scanning USB MTP device...",
+                        )
+                        .to_string();
+                        self.rt.spawn(async move {
+                            let res = tokio::task::spawn_blocking(move || {
+                                compare_folders_mtp(
+                                    &left_dir,
+                                    &dev.device_id,
+                                    &subpath,
+                                    compute_hash,
+                                    preset,
+                                )
+                                .map_err(|e| e.to_string())
+                            })
+                            .await
+                            .unwrap_or_else(|e| Err(e.to_string()));
+                            let _ = ui_tx.send(UiUpdate::FolderSyncCompared(res)).await;
+                        });
+                    }
+                }
+                Task::none()
+            }
+            Message::FolderSyncTogglePause => {
+                if let Some(ctrl) = &self.folder_sync_control {
+                    if self.folder_sync_paused {
+                        ctrl.resume();
+                        self.folder_sync_paused = false;
+                        self.folder_sync_status = tr(
+                            self.language,
+                            "Возобновление синхронизации...",
+                            "Resuming sync...",
+                        )
+                        .to_string();
+                    } else {
+                        ctrl.pause();
+                        self.folder_sync_paused = true;
+                        self.folder_sync_status =
+                            tr(self.language, "Пауза синхронизации", "Sync paused").to_string();
+                    }
+                }
+                Task::none()
+            }
+            Message::FolderSyncResumeSaved => {
+                if self.folder_sync_running || self.folder_sync_comparing {
+                    return Task::none();
+                }
+                let Some(cp) = self.folder_sync_saved_checkpoint.clone() else {
+                    return Task::none();
+                };
+                let l = self.language;
+                let left_dir = PathBuf::from(&cp.left_dir);
+                let target = match cp.mode.as_str() {
+                    "local" => SyncResumeTarget::Local {
+                        right_dir: PathBuf::from(&cp.right_target),
+                    },
+                    "ftp" => match cp.ftp_config() {
+                        Ok(cfg) => SyncResumeTarget::Ftp { cfg },
+                        Err(e) => {
+                            self.push_toast(
+                                format!("{}: {e}", tr(l, "Ошибка FTP конфига", "FTP config error")),
+                                ToastKind::Error,
+                            );
+                            return Task::none();
+                        }
+                    },
+                    "mtp" => {
+                        let (dev_id, sub) = cp
+                            .right_target
+                            .split_once('|')
+                            .map(|(a, b)| (a.to_string(), b.to_string()))
+                            .unwrap_or_else(|| (cp.right_target.clone(), String::new()));
+                        SyncResumeTarget::Mtp {
+                            device_id: dev_id,
+                            subpath: sub,
+                        }
+                    }
+                    _ => match cp.right_target.trim().parse::<SocketAddr>() {
+                        Ok(addr) => SyncResumeTarget::Remote {
+                            addr,
+                            identity: self.identity.clone(),
+                            remote_dir: cp.ftp_config_json.clone(),
+                        },
+                        Err(_) => {
+                            let Some(addr) = self.target_addr() else {
+                                self.push_toast(
+                                    tr(l, "Сначала выберите пир", "Select a peer first").to_string(),
+                                    ToastKind::Warning,
+                                );
+                                return Task::none();
+                            };
+                            SyncResumeTarget::Remote {
+                                addr,
+                                identity: self.identity.clone(),
+                                remote_dir: cp.right_target.clone(),
+                            }
+                        }
+                    },
+                };
+                self.folder_sync_status = tr(
+                    l,
+                    "Возобновление прерванной синхронизации...",
+                    "Resuming interrupted sync...",
+                )
+                .to_string();
+                self.launch_resumable_folder_sync(
+                    target,
+                    left_dir,
+                    cp.right_target,
+                    cp.ftp_config_json,
+                    cp.items,
+                    cp.completed_rel_paths,
+                );
+                Task::none()
+            }
+            Message::FolderSyncDiscardSaved => {
+                SyncCheckpoint::clear(&Self::folder_sync_checkpoint_path());
+                self.folder_sync_saved_checkpoint = None;
+                Task::none()
+            }
+            Message::FolderSyncCancel => {
+                if let Some(ctrl) = &self.folder_sync_control {
+                    ctrl.cancel();
+                }
+                self.folder_sync_comparing = false;
+                self.folder_sync_running = false;
+                self.folder_sync_paused = false;
+                self.folder_sync_started_at = None;
+                self.folder_sync_progress = None;
+                self.folder_sync_saved_checkpoint =
+                    SyncCheckpoint::load(&Self::folder_sync_checkpoint_path())
+                        .filter(|c| c.remaining_count() > 0);
+                self.folder_sync_status =
+                    tr(self.language, "Отменено пользователем", "Cancelled by user").to_string();
+                Task::none()
+            }
+            Message::FolderSyncApplyPreset(preset) => {
+                self.folder_sync_preset = preset;
+                self.folder_sync_saved_actions.clear();
+                if let Some(ref mut res) = self.folder_sync_result {
+                    apply_preset(res, preset);
+                }
+                Task::none()
+            }
+            Message::FolderSyncCycleItemAction(rel_path) => {
+                if let Some(ref mut res) = self.folder_sync_result
+                    && let Some(item) = res.items.iter_mut().find(|i| i.rel_path == rel_path)
+                {
+                    item.action = cycle_sync_action(item.status, item.action);
+                    if item.action == lier_sync_core::SyncAction::Skip {
+                        self.folder_sync_saved_actions.remove(&rel_path);
+                    }
+                }
+                Task::none()
+            }
+            Message::FolderSyncSearchChanged(s) => {
+                self.folder_sync_search = s;
+                self.folder_sync_visible_limit = 250;
+                Task::none()
+            }
+            Message::FolderSyncFilterChanged(f) => {
+                self.folder_sync_filter = f;
+                self.folder_sync_visible_limit = 250;
+                Task::none()
+            }
+            Message::FolderSyncDirFilterChanged(d) => {
+                self.folder_sync_dir_filter = d;
+                self.folder_sync_visible_limit = 250;
+                Task::none()
+            }
+            Message::FolderSyncExtFilterChanged(e) => {
+                self.folder_sync_ext_filter = e;
+                self.folder_sync_visible_limit = 250;
+                Task::none()
+            }
+            Message::FolderSyncClearFilters => {
+                self.folder_sync_filter = FolderSyncFilter::All;
+                self.folder_sync_dir_filter.clear();
+                self.folder_sync_ext_filter.clear();
+                self.folder_sync_search.clear();
+                self.folder_sync_visible_limit = 250;
+                Task::none()
+            }
+            Message::FolderSyncToggleItemEnabled(rel_path, enabled) => {
+                if let Some(ref mut res) = self.folder_sync_result
+                    && let Some(item) = res.items.iter_mut().find(|i| i.rel_path == rel_path)
+                {
+                    set_item_enabled(
+                        item,
+                        enabled,
+                        &mut self.folder_sync_saved_actions,
+                        self.folder_sync_preset,
+                    );
+                }
+                Task::none()
+            }
+            Message::FolderSyncToggleCategory(cat, enabled) => {
+                if let Some(ref mut res) = self.folder_sync_result {
+                    for item in &mut res.items {
+                        if item_matches_category(item, cat) {
+                            set_item_enabled(
+                                item,
+                                enabled,
+                                &mut self.folder_sync_saved_actions,
+                                self.folder_sync_preset,
+                            );
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::FolderSyncToggleFilteredEnabled(enabled) => {
+                if let Some(ref mut res) = self.folder_sync_result {
+                    let targets: HashSet<String> = filtered_folder_sync_items(
+                        &res.items,
+                        self.folder_sync_filter,
+                        &self.folder_sync_dir_filter,
+                        &self.folder_sync_ext_filter,
+                        &self.folder_sync_search,
+                    )
+                    .into_iter()
+                    .map(|i| i.rel_path.clone())
+                    .collect();
+                    for item in &mut res.items {
+                        if targets.contains(&item.rel_path) {
+                            set_item_enabled(
+                                item,
+                                enabled,
+                                &mut self.folder_sync_saved_actions,
+                                self.folder_sync_preset,
+                            );
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::FolderSyncToggleRowSelect(rel_path) => {
+                if self.current_modifiers.shift()
+                    && let (Some(res), Some(anchor)) = (
+                        self.folder_sync_result.as_ref(),
+                        self.folder_sync_last_clicked.as_ref(),
+                    )
+                {
+                    let filtered = filtered_folder_sync_items(
+                        &res.items,
+                        self.folder_sync_filter,
+                        &self.folder_sync_dir_filter,
+                        &self.folder_sync_ext_filter,
+                        &self.folder_sync_search,
+                    );
+                    let a_idx = filtered.iter().position(|i| &i.rel_path == anchor);
+                    let b_idx = filtered.iter().position(|i| i.rel_path == rel_path);
+                    if let (Some(a), Some(b)) = (a_idx, b_idx) {
+                        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                        for it in &filtered[lo..=hi] {
+                            self.folder_sync_selected.insert(it.rel_path.clone());
+                        }
+                        self.folder_sync_last_clicked = Some(rel_path);
+                        return Task::none();
+                    }
+                }
+                if !self.folder_sync_selected.remove(&rel_path) {
+                    self.folder_sync_selected.insert(rel_path.clone());
+                }
+                self.folder_sync_last_clicked = Some(rel_path);
+                Task::none()
+            }
+            Message::FolderSyncSelectAllFiltered(select_all) => {
+                if select_all {
+                    if let Some(ref res) = self.folder_sync_result {
+                        for item in filtered_folder_sync_items(
+                            &res.items,
+                            self.folder_sync_filter,
+                            &self.folder_sync_dir_filter,
+                            &self.folder_sync_ext_filter,
+                            &self.folder_sync_search,
+                        ) {
+                            self.folder_sync_selected.insert(item.rel_path.clone());
+                        }
+                    }
+                } else {
+                    self.folder_sync_selected.clear();
+                    self.folder_sync_last_clicked = None;
+                }
+                Task::none()
+            }
+            Message::FolderSyncBatchAction(op) => {
+                if let Some(ref mut res) = self.folder_sync_result {
+                    let targets: HashSet<String> = if !self.folder_sync_selected.is_empty() {
+                        self.folder_sync_selected.clone()
+                    } else {
+                        filtered_folder_sync_items(
+                            &res.items,
+                            self.folder_sync_filter,
+                            &self.folder_sync_dir_filter,
+                            &self.folder_sync_ext_filter,
+                            &self.folder_sync_search,
+                        )
+                        .into_iter()
+                        .map(|i| i.rel_path.clone())
+                        .collect()
+                    };
+                    for item in &mut res.items {
+                        if targets.contains(&item.rel_path) {
+                            apply_batch_op_to_item(
+                                item,
+                                op,
+                                &mut self.folder_sync_saved_actions,
+                                self.folder_sync_preset,
+                            );
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::FolderSyncShowMoreRows => {
+                self.folder_sync_visible_limit = self.folder_sync_visible_limit.saturating_add(250);
+                Task::none()
+            }
+            Message::FolderSyncShowAllRows => {
+                self.folder_sync_visible_limit = usize::MAX;
+                Task::none()
+            }
+            Message::FolderSyncOpenConflictsModal => {
+                self.folder_sync_conflicts_modal = true;
+                Task::none()
+            }
+            Message::FolderSyncCloseConflictsModal => {
+                self.folder_sync_conflicts_modal = false;
+                Task::none()
+            }
+            Message::FolderSyncResolveConflict(rel_path, choice) => {
+                if let Some(ref mut res) = self.folder_sync_result
+                    && let Some(item) = res.items.iter_mut().find(|i| i.rel_path == rel_path)
+                {
+                    item.action = resolve_conflict_action(choice);
+                }
+                Task::none()
+            }
+            Message::FolderSyncResolveAllConflicts(choice) => {
+                if let Some(ref mut res) = self.folder_sync_result {
+                    let act = resolve_conflict_action(choice);
+                    for item in &mut res.items {
+                        if item.status == lier_sync_core::DiffStatus::Conflict {
+                            item.action = act;
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::FolderSyncRequestExecute => {
+                if self.folder_sync_comparing || self.folder_sync_running {
+                    return Task::none();
+                }
+                let Some(ref res) = self.folder_sync_result else {
+                    return Task::none();
+                };
+                let counts = res.counts();
+                if counts.actionable == 0 {
+                    return Task::none();
+                }
+                if counts.pending_deletes > 0 {
+                    self.folder_sync_confirm_delete_modal = true;
+                    return Task::none();
+                }
+                self.start_folder_sync_execution();
+                Task::none()
+            }
+            Message::FolderSyncConfirmDeleteModal(confirmed) => {
+                self.folder_sync_confirm_delete_modal = false;
+                if confirmed {
+                    self.start_folder_sync_execution();
+                }
+                Task::none()
+            }
+
             Message::RefreshEcosystem => {
                 let ui_tx = self.ui_tx.clone();
                 let bridge_port = self.bridge_port;
@@ -2129,7 +3153,7 @@ impl LierSyncApp {
         let logo_widget = iced_image(self.logo_handle.clone()).width(28).height(28);
         let accent_teal = p.accent_teal;
 
-        let version_badge = container(text("v1.3").size(11).color(accent_teal))
+        let version_badge = container(text("v1.4").size(11).color(accent_teal))
             .padding([3, 8])
             .style(move |theme| {
                 let pal = theme::LierPalette::from_theme(theme);
@@ -2203,7 +3227,13 @@ impl LierSyncApp {
                 self.tab
             ),
             tab_button(
-                tr(l, "Синхронизация", "Sync"),
+                tr(l, "Разовая синхр.", "Folder Sync"),
+                ICON_SYNC,
+                ActiveTab::FolderSync,
+                self.tab
+            ),
+            tab_button(
+                tr(l, "Автосинхр.", "Auto Sync"),
                 ICON_SYNC,
                 ActiveTab::SyncFolders,
                 self.tab
@@ -2239,6 +3269,7 @@ impl LierSyncApp {
 
         let body: Element<'_, Message> = match self.tab {
             ActiveTab::QuickSend => views::quick_send::view(self, p),
+            ActiveTab::FolderSync => views::folder_sync::view(self, p),
             ActiveTab::SyncFolders => views::sync_folders::view(self, p),
             ActiveTab::Clipboard => views::clipboard::view(self, p),
             ActiveTab::Channels => views::channels::view(self, p),
@@ -2300,11 +3331,198 @@ impl LierSyncApp {
         if let Some(modal) = views::overlays::incoming_approval_modal(self, p) {
             layers.push(modal);
         }
+        if let Some(modal) = views::overlays::folder_sync_conflict_modal(self, p) {
+            layers.push(modal);
+        }
+        if let Some(modal) = views::overlays::folder_sync_delete_confirm_modal(self, p) {
+            layers.push(modal);
+        }
         if !self.toasts.is_empty() {
             layers.push(views::overlays::toast_stack(self, p));
         }
 
         stack(layers).width(Fill).height(Fill).into()
+    }
+
+    fn folder_sync_checkpoint_path() -> PathBuf {
+        AppConfig::default_path()
+            .parent()
+            .map(SyncCheckpoint::default_path)
+            .unwrap_or_else(|| SyncCheckpoint::default_path(std::path::Path::new(".")))
+    }
+
+    fn launch_resumable_folder_sync(
+        &mut self,
+        target: SyncResumeTarget,
+        left_dir: PathBuf,
+        right_target_str: String,
+        ftp_config_json: String,
+        items: Vec<lier_sync_core::ComparisonItem>,
+        initial_completed: std::collections::BTreeSet<String>,
+    ) {
+        let ctrl = TransferControl::new();
+        self.folder_sync_running = true;
+        self.folder_sync_paused = false;
+        self.folder_sync_started_at = Some(Instant::now());
+        self.folder_sync_control = Some(ctrl.clone());
+        let ui_tx = self.ui_tx.clone();
+        let cp_path = Self::folder_sync_checkpoint_path();
+
+        self.rt.spawn(async move {
+            let tx_prog = ui_tx.clone();
+            let res = execute_sync_resumable(
+                &target,
+                &left_dir,
+                &right_target_str,
+                &ftp_config_json,
+                items,
+                Some(&cp_path),
+                initial_completed,
+                &ctrl,
+                move |prog| {
+                    let _ = tx_prog.try_send(UiUpdate::FolderSyncProgress(prog));
+                },
+            )
+            .await
+            .map_err(|e| e.to_string());
+            let _ = ui_tx.send(UiUpdate::FolderSyncFinished(res)).await;
+        });
+    }
+
+    fn start_folder_sync_execution(&mut self) {
+        let Some(ref res) = self.folder_sync_result else {
+            return;
+        };
+        let items = res.items.clone();
+        let left_dir = PathBuf::from(self.folder_sync_left.trim());
+        let l = self.language;
+
+        match self.folder_sync_target_mode {
+            FolderSyncTargetMode::Local => {
+                let right_dir = PathBuf::from(self.folder_sync_right_local.trim());
+                let right_str = right_dir.display().to_string();
+                self.folder_sync_status =
+                    tr(l, "Выполнение синхронизации...", "Executing folder sync...").to_string();
+                self.launch_resumable_folder_sync(
+                    SyncResumeTarget::Local { right_dir },
+                    left_dir,
+                    right_str,
+                    String::new(),
+                    items,
+                    std::collections::BTreeSet::new(),
+                );
+            }
+            FolderSyncTargetMode::Remote => {
+                let Some(addr) = self.target_addr() else {
+                    self.push_toast(
+                        tr(l, "Сначала выберите пир", "Select a peer first").to_string(),
+                        ToastKind::Warning,
+                    );
+                    return;
+                };
+                let remote_dir = self.folder_sync_remote_path.trim().to_string();
+                let identity = self.identity.clone();
+                self.folder_sync_status = tr(
+                    l,
+                    "Удалённая P2P синхронизация...",
+                    "Executing remote P2P folder sync...",
+                )
+                .to_string();
+                self.launch_resumable_folder_sync(
+                    SyncResumeTarget::Remote {
+                        addr,
+                        identity,
+                        remote_dir: remote_dir.clone(),
+                    },
+                    left_dir,
+                    addr.to_string(),
+                    remote_dir,
+                    items,
+                    std::collections::BTreeSet::new(),
+                );
+            }
+            FolderSyncTargetMode::Ftp => {
+                let Ok(cfg) = self.build_ftp_config() else {
+                    self.push_toast(
+                        tr(
+                            l,
+                            "Укажите корректный FTP хост и порт",
+                            "Enter valid FTP host and port",
+                        )
+                        .to_string(),
+                        ToastKind::Warning,
+                    );
+                    return;
+                };
+                let ftp_json = SyncCheckpoint::encode_ftp_config(&cfg);
+                let right_str = cfg.remote_dir.clone();
+                self.folder_sync_status =
+                    tr(l, "FTP синхронизация...", "Executing FTP folder sync...").to_string();
+                self.launch_resumable_folder_sync(
+                    SyncResumeTarget::Ftp { cfg },
+                    left_dir,
+                    right_str,
+                    ftp_json,
+                    items,
+                    std::collections::BTreeSet::new(),
+                );
+            }
+            FolderSyncTargetMode::Mtp => {
+                let Some(dev) = self
+                    .folder_sync_mtp_selected_idx
+                    .and_then(|i| self.folder_sync_mtp_devices.get(i))
+                    .cloned()
+                else {
+                    self.push_toast(
+                        tr(l, "Выберите USB MTP устройство", "Select a USB MTP device").to_string(),
+                        ToastKind::Warning,
+                    );
+                    return;
+                };
+                let subpath = self.folder_sync_mtp_path.trim().to_string();
+                let right_str = format!("{}|{}", dev.device_id, subpath);
+                self.folder_sync_status = tr(
+                    l,
+                    "USB MTP синхронизация...",
+                    "Executing USB MTP folder sync...",
+                )
+                .to_string();
+                self.launch_resumable_folder_sync(
+                    SyncResumeTarget::Mtp {
+                        device_id: dev.device_id,
+                        subpath,
+                    },
+                    left_dir,
+                    right_str,
+                    String::new(),
+                    items,
+                    std::collections::BTreeSet::new(),
+                );
+            }
+        }
+    }
+
+    fn build_ftp_config(&self) -> std::result::Result<lier_sync_core::FtpTargetConfig, ()> {
+        let host = self.folder_sync_ftp_host.trim().to_string();
+        if host.is_empty() {
+            return Err(());
+        }
+        let port = self
+            .folder_sync_ftp_port
+            .trim()
+            .parse::<u16>()
+            .map_err(|_| ())?;
+        Ok(lier_sync_core::FtpTargetConfig {
+            host,
+            port,
+            username: self.folder_sync_ftp_user.trim().to_string(),
+            password: self.folder_sync_ftp_pass.clone(),
+            remote_dir: if self.folder_sync_ftp_path.trim().is_empty() {
+                "/".to_string()
+            } else {
+                self.folder_sync_ftp_path.trim().to_string()
+            },
+        })
     }
 }
 
@@ -2357,7 +3575,7 @@ fn load_window_icon() -> Option<window::Icon> {
 
 fn main() -> iced::Result {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let has_send_flag = args.iter().any(|a| a == "--send");
+    let is_minimized = args.iter().any(|a| a == "--minimized");
     let cli_paths: Vec<PathBuf> = args
         .iter()
         .filter(|a| a.as_str() != "--send" && a.as_str() != "--minimized")
@@ -2365,11 +3583,21 @@ fn main() -> iced::Result {
         .filter(|p| p.exists())
         .collect();
 
-    if (has_send_flag || !cli_paths.is_empty())
-        && try_forward_paths_to_running_instance(LIERSYNC_BRIDGE_PORT, &cli_paths, true)
-    {
+    let Some(_single_instance_guard) = system::SingleInstanceGuard::acquire() else {
+        // Another LierSync instance is already running: bring it to foreground (unless --minimized)
+        // and forward any queued file paths.
+        for _ in 0..8 {
+            if try_forward_paths_to_running_instance(
+                LIERSYNC_BRIDGE_PORT,
+                &cli_paths,
+                !is_minimized,
+            ) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(75));
+        }
         return Ok(());
-    }
+    };
 
     iced::daemon(LierSyncApp::new, LierSyncApp::update, LierSyncApp::view)
         .title(LierSyncApp::title)
@@ -2407,5 +3635,94 @@ mod tests {
             ConflictChoice(ConflictResolutionPolicy::KeepRemote, AppLanguage::Ru).to_string(),
             "Брать удалённый"
         );
+    }
+
+    #[test]
+    fn folder_sync_action_cycling_and_filtering_work() {
+        use crate::state::{FolderSyncConflictChoice, filtered_folder_sync_items};
+        use lier_sync_core::{ComparisonItem, DiffStatus, FolderFileInfo, SyncAction};
+
+        assert_eq!(
+            cycle_sync_action(DiffStatus::OnlyLeft, SyncAction::CopyLeftToRight),
+            SyncAction::DeleteLeft
+        );
+        assert_eq!(
+            cycle_sync_action(DiffStatus::OnlyLeft, SyncAction::DeleteLeft),
+            SyncAction::Skip
+        );
+        assert_eq!(
+            cycle_sync_action(DiffStatus::OnlyLeft, SyncAction::Skip),
+            SyncAction::CopyLeftToRight
+        );
+        assert_eq!(
+            cycle_sync_action(DiffStatus::Moved, SyncAction::MoveRight),
+            SyncAction::CopyLeftToRight
+        );
+        assert_eq!(
+            cycle_sync_action(DiffStatus::Moved, SyncAction::CopyLeftToRight),
+            SyncAction::Skip
+        );
+        assert_eq!(
+            resolve_conflict_action(FolderSyncConflictChoice::KeepBoth),
+            SyncAction::KeepBoth
+        );
+
+        let sample_info = |name: &str| FolderFileInfo {
+            rel_path: name.into(),
+            size: 10,
+            mtime: 100,
+            file_hash: None,
+        };
+        let items = vec![
+            ComparisonItem {
+                rel_path: "a/one.txt".into(),
+                left: Some(sample_info("a/one.txt")),
+                right: None,
+                status: DiffStatus::OnlyLeft,
+                action: SyncAction::CopyLeftToRight,
+                legacy_right_path: None,
+            },
+            ComparisonItem {
+                rel_path: "b/conflict.txt".into(),
+                left: Some(sample_info("b/conflict.txt")),
+                right: Some(sample_info("b/conflict.txt")),
+                status: DiffStatus::Conflict,
+                action: SyncAction::Skip,
+                legacy_right_path: None,
+            },
+        ];
+
+        assert_eq!(
+            filtered_folder_sync_items(&items, FolderSyncFilter::All, "", "", "").len(),
+            2
+        );
+        assert_eq!(
+            filtered_folder_sync_items(&items, FolderSyncFilter::Actionable, "", "", "").len(),
+            1
+        );
+        assert_eq!(
+            filtered_folder_sync_items(&items, FolderSyncFilter::Conflicts, "", "", "CONF").len(),
+            1
+        );
+        assert_eq!(
+            filtered_folder_sync_items(&items, FolderSyncFilter::All, "a/", ".txt", "one !conf")
+                .len(),
+            1
+        );
+
+        let mut test_items = items.clone();
+        let mut saved = HashMap::new();
+        set_item_enabled(&mut test_items[0], false, &mut saved, SyncPreset::TwoWay);
+        assert_eq!(test_items[0].action, SyncAction::Skip);
+        set_item_enabled(&mut test_items[0], true, &mut saved, SyncPreset::TwoWay);
+        assert_eq!(test_items[0].action, SyncAction::CopyLeftToRight);
+
+        apply_batch_op_to_item(
+            &mut test_items[1],
+            FolderSyncBatchOp::CopyLeftToRight,
+            &mut saved,
+            SyncPreset::TwoWay,
+        );
+        assert_eq!(test_items[1].action, SyncAction::CopyLeftToRight);
     }
 }

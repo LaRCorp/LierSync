@@ -48,6 +48,47 @@ data class SyncPreviewDto(
     val error: String? = null
 )
 
+@Immutable
+data class FtpServerStatusDto(
+    val running: Boolean,
+    val port: Int = 2121,
+    val rootDir: String = "",
+    val urls: List<String> = emptyList(),
+    val error: String? = null
+)
+
+@Immutable
+data class FolderSyncSideDto(
+    val size: Long,
+    val mtime: Long
+)
+
+@Immutable
+data class ComparisonItemDto(
+    val relPath: String,
+    val status: String,
+    val action: String,
+    val left: FolderSyncSideDto?,
+    val right: FolderSyncSideDto?,
+    val legacyRightPath: String? = null,
+    val rawJson: String
+)
+
+@Immutable
+data class FolderCompareResultDto(
+    val ok: Boolean,
+    val leftRoot: String = "",
+    val rightRoot: String = "",
+    val items: List<ComparisonItemDto> = emptyList(),
+    val identicalCount: Int = 0,
+    val onlyLeftCount: Int = 0,
+    val onlyRightCount: Int = 0,
+    val differentCount: Int = 0,
+    val conflictCount: Int = 0,
+    val movedCount: Int = 0,
+    val error: String? = null
+)
+
 sealed interface MobileEvent {
     data class IncomingFile(
         val fromPeer: String,
@@ -71,9 +112,38 @@ sealed interface MobileEvent {
     ) : MobileEvent
 
     data class SyncActivity(val folderId: String, val message: String) : MobileEvent
+    data class TransferActivity(
+        val peer: String,
+        val direction: String,
+        val relPath: String,
+        val bytes: Long,
+        val totalBytes: Long,
+        val completed: Boolean
+    ) : MobileEvent
     data class PeerPaired(val peer: TrustedPeerItem) : MobileEvent
     data class Error(val message: String) : MobileEvent
 }
+
+@Immutable
+data class FolderSyncProgressDto(
+    val running: Boolean = false,
+    val paused: Boolean = false,
+    val waitingNetwork: Boolean = false,
+    val doneItems: Int = 0,
+    val totalItems: Int = 0,
+    val bytesDone: Long = 0L,
+    val totalBytes: Long = 0L,
+    val speedBps: Long = 0L,
+    val currentPath: String = ""
+)
+
+@Immutable
+data class SavedSyncCheckpointDto(
+    val hasSaved: Boolean = false,
+    val remaining: Int = 0,
+    val mode: String = "",
+    val leftDir: String = ""
+)
 
 object LierSyncNative {
     init {
@@ -98,7 +168,33 @@ object LierSyncNative {
     external fun generatePairingQrPng(addrStr: String, pinStr: String, sizePx: Int): ByteArray
     external fun parsePairingUriJson(rawUri: String): String
     external fun setPowerSaveMode(enabled: Boolean)
+    external fun isPathSuppressed(path: String): Boolean
     external fun triggerDiscovery()
+    external fun startFtpServerJson(rootDir: String, port: Int, username: String, password: String, readOnly: Boolean): String
+    external fun stopFtpServer()
+    external fun getFtpServerStatusJson(): String
+    external fun compareFoldersOnceJson(
+        mode: String,
+        leftDir: String,
+        rightTarget: String,
+        ftpConfigJson: String,
+        computeHash: Boolean,
+        preset: String
+    ): String
+    external fun executeFolderSyncOnceJson(
+        mode: String,
+        leftDir: String,
+        rightTarget: String,
+        ftpConfigJson: String,
+        itemsJson: String
+    ): String
+    external fun getFolderSyncProgressJson(): String
+    external fun pauseFolderSync()
+    external fun resumeFolderSync()
+    external fun cancelFolderSync()
+    external fun getSavedSyncCheckpointJson(): String
+    external fun resumeSavedFolderSyncJson(): String
+    external fun discardSavedSyncCheckpoint()
 
     fun parseNodeInfo(raw: String): NodeInfo? = runCatching {
         val obj = JSONObject(raw)
@@ -182,6 +278,16 @@ object LierSyncNative {
                             message = o.optString("message")
                         )
                     )
+                    "TransferActivity" -> add(
+                        MobileEvent.TransferActivity(
+                            peer = o.optString("peer"),
+                            direction = o.optString("direction"),
+                            relPath = o.optString("rel_path"),
+                            bytes = o.optLong("bytes"),
+                            totalBytes = o.optLong("total_bytes"),
+                            completed = o.optBoolean("completed")
+                        )
+                    )
                     "PeerPaired" -> add(
                         MobileEvent.PeerPaired(
                             TrustedPeerItem(
@@ -210,4 +316,88 @@ object LierSyncNative {
             )
         }
     }.getOrElse { SyncPreviewDto(0, 0, 0, it.message) }
+
+    fun parseFtpStatus(raw: String): FtpServerStatusDto = runCatching {
+        val o = JSONObject(raw)
+        if (o.has("ok") && !o.optBoolean("ok")) {
+            return@runCatching FtpServerStatusDto(running = false, error = o.optString("error"))
+        }
+        val running = o.optBoolean("running", o.optBoolean("ok", false))
+        val urlsArr = o.optJSONArray("urls")
+        val urls = if (urlsArr != null) {
+            List(urlsArr.length()) { urlsArr.optString(it) }.filter { it.isNotBlank() }
+        } else {
+            emptyList()
+        }
+        FtpServerStatusDto(
+            running = running,
+            port = o.optInt("port", 2121),
+            rootDir = o.optString("root_dir"),
+            urls = urls
+        )
+    }.getOrElse { FtpServerStatusDto(running = false, error = it.message) }
+
+    fun parseFolderCompareResult(raw: String): FolderCompareResultDto = runCatching {
+        val o = JSONObject(raw)
+        if (!o.optBoolean("ok", false)) {
+            return@runCatching FolderCompareResultDto(ok = false, error = o.optString("error"))
+        }
+        val arr = o.optJSONArray("items") ?: JSONArray()
+        val items = buildList {
+            for (i in 0 until arr.length()) {
+                val itObj = arr.optJSONObject(i) ?: continue
+                val lObj = itObj.optJSONObject("left")
+                val rObj = itObj.optJSONObject("right")
+                add(
+                    ComparisonItemDto(
+                        relPath = itObj.optString("rel_path"),
+                        status = itObj.optString("status"),
+                        action = itObj.optString("action"),
+                        left = lObj?.let { FolderSyncSideDto(it.optLong("size"), it.optLong("mtime")) },
+                        right = rObj?.let { FolderSyncSideDto(it.optLong("size"), it.optLong("mtime")) },
+                        legacyRightPath = itObj.optString("legacy_right_path").takeIf { it.isNotBlank() },
+                        rawJson = itObj.toString()
+                    )
+                )
+            }
+        }
+        val counts = o.optJSONObject("counts")
+        FolderCompareResultDto(
+            ok = true,
+            leftRoot = o.optString("left_root"),
+            rightRoot = o.optString("right_root"),
+            items = items,
+            identicalCount = counts?.optInt("identical") ?: 0,
+            onlyLeftCount = counts?.optInt("only_left") ?: 0,
+            onlyRightCount = counts?.optInt("only_right") ?: 0,
+            differentCount = counts?.optInt("different") ?: 0,
+            conflictCount = counts?.optInt("conflicts") ?: 0,
+            movedCount = counts?.optInt("moved") ?: 0
+        )
+    }.getOrElse { FolderCompareResultDto(ok = false, error = it.message) }
+
+    fun parseFolderSyncProgress(raw: String): FolderSyncProgressDto = runCatching {
+        val o = JSONObject(raw)
+        FolderSyncProgressDto(
+            running = o.optBoolean("running", false),
+            paused = o.optBoolean("paused", false),
+            waitingNetwork = o.optBoolean("waiting_network", false),
+            doneItems = o.optInt("done_items", 0),
+            totalItems = o.optInt("total_items", 0),
+            bytesDone = o.optLong("bytes_done", 0L),
+            totalBytes = o.optLong("total_bytes", 0L),
+            speedBps = o.optLong("speed_bps", 0L),
+            currentPath = o.optString("current_path")
+        )
+    }.getOrDefault(FolderSyncProgressDto())
+
+    fun parseSavedCheckpoint(raw: String): SavedSyncCheckpointDto = runCatching {
+        val o = JSONObject(raw)
+        SavedSyncCheckpointDto(
+            hasSaved = o.optBoolean("has_saved", false),
+            remaining = o.optInt("remaining", 0),
+            mode = o.optString("mode"),
+            leftDir = o.optString("left_dir")
+        )
+    }.getOrDefault(SavedSyncCheckpointDto())
 }

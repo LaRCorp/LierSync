@@ -243,6 +243,58 @@ pub fn send_os_notification(title: &str, body: &str) {
     });
 }
 
+#[cfg(target_os = "windows")]
+pub struct SingleInstanceGuard {
+    handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+#[cfg(not(target_os = "windows"))]
+pub struct SingleInstanceGuard {
+    _lock: std::net::TcpListener,
+}
+
+impl SingleInstanceGuard {
+    /// Ensure only one LierSync desktop instance can run per user session.
+    pub fn acquire() -> Option<Self> {
+        Self::acquire_for_name("Local\\LierSync_SingleInstance_v1")
+    }
+
+    pub fn acquire_for_name(name: &str) -> Option<Self> {
+        #[cfg(target_os = "windows")]
+        {
+            use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError};
+            use windows_sys::Win32::System::Threading::CreateMutexW;
+
+            let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+            let handle = unsafe { CreateMutexW(std::ptr::null(), 0, wide.as_ptr()) };
+            if handle.is_null() {
+                return None;
+            }
+            if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+                unsafe { CloseHandle(handle) };
+                return None;
+            }
+            Some(Self { handle })
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = name;
+            std::net::TcpListener::bind(("127.0.0.1", 47791))
+                .ok()
+                .map(|_lock| Self { _lock })
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(self.handle) };
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -252,5 +304,18 @@ mod tests {
     fn windows_sendto_path_points_to_liersync_lnk() {
         let p = windows_sendto_lnk_path().expect("APPDATA present");
         assert!(p.ends_with("SendTo\\LierSync.lnk"));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn single_instance_guard_blocks_second_acquire_until_dropped() {
+        let name = format!("Local\\LierSync_Test_{}", std::process::id());
+        let first = SingleInstanceGuard::acquire_for_name(&name);
+        assert!(first.is_some());
+        let second = SingleInstanceGuard::acquire_for_name(&name);
+        assert!(second.is_none());
+        drop(first);
+        let third = SingleInstanceGuard::acquire_for_name(&name);
+        assert!(third.is_some());
     }
 }

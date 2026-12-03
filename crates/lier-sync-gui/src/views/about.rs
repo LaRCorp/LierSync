@@ -19,7 +19,7 @@ pub fn view<'a>(app: &'a LierSyncApp, p: LierPalette) -> Element<'a, Message> {
                 column![
                     row![
                         text("LierSync").size(22),
-                        text("v1.3").size(13).color(p.accent_teal),
+                        text("v1.4").size(13).color(p.accent_teal),
                     ]
                     .spacing(8)
                     .align_y(Alignment::Center),

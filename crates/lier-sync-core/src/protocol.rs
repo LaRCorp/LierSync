@@ -1,6 +1,7 @@
 // LierSync — Copyright (C) 2026 LaRevole (LaRCorp) — GPL-3.0-only
 
 use crate::error::{LierError, Result};
+use crate::folder_sync::FolderFileInfo;
 use crate::merkle::MerkleTree;
 use crate::security::SessionCipher;
 use serde::{Deserialize, Serialize};
@@ -40,10 +41,14 @@ pub enum Frame {
         rel_path: Option<String>,
         file_size: u64,
         sha256: String,
+        #[serde(default)]
+        file_mtime: i64,
     },
     QuickSendAccept {
         transfer_id: String,
         accepted: bool,
+        #[serde(default)]
+        resume_offset: u64,
     },
     FileChunk {
         transfer_id: String,
@@ -100,6 +105,39 @@ pub enum Frame {
         height: u32,
         png_bytes: Vec<u8>,
     },
+    FolderSyncRequest {
+        folder_path: String,
+        compute_hash: bool,
+    },
+    FolderSyncResult {
+        root_hash: String,
+        files: Vec<FolderFileInfo>,
+    },
+    FolderSyncPullFile {
+        folder_path: String,
+        rel_path: String,
+        #[serde(default)]
+        resume_offset: u64,
+    },
+    FolderSyncPushFile {
+        folder_path: String,
+        rel_path: String,
+        file_size: u64,
+        sha256: String,
+        #[serde(default)]
+        file_mtime: i64,
+        #[serde(default)]
+        resume_offset: u64,
+    },
+    FolderSyncDeleteFile {
+        folder_path: String,
+        rel_path: String,
+    },
+    FolderSyncMoveFile {
+        folder_path: String,
+        from_rel: String,
+        to_rel: String,
+    },
     Ack {
         message: String,
     },
@@ -124,8 +162,10 @@ pub async fn write_frame_with<W: AsyncWriteExt + Unpin>(
     let payload = cipher.seal(&raw)?;
     let len =
         u32::try_from(payload.len()).map_err(|_| LierError::Protocol("Frame too large".into()))?;
-    writer.write_all(&len.to_be_bytes()).await?;
-    writer.write_all(&payload).await?;
+    let mut packet = Vec::with_capacity(4 + payload.len());
+    packet.extend_from_slice(&len.to_be_bytes());
+    packet.extend_from_slice(&payload);
+    writer.write_all(&packet).await?;
     writer.flush().await?;
     Ok(())
 }

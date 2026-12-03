@@ -1,6 +1,7 @@
 // LierSync — Copyright (C) 2026 LaRevole (LaRCorp) — GPL-3.0-only
 
 use crate::config::AppLanguage;
+use crate::fs_guard::{global_echo_guard, is_internal_sync_artifact};
 use crate::ignore::IgnoreRules;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -90,8 +91,15 @@ pub fn spawn_folder_watcher(
             tokio::time::sleep(interval).await;
             let curr = snapshot_dir(&path);
             if curr != prev {
-                let (added, modified, removed) = diff_snapshots(&prev, &curr);
+                let (mut added, mut modified, mut removed) = diff_snapshots(&prev, &curr);
                 prev = curr;
+                let guard = global_echo_guard();
+                added.retain(|rel| !guard.is_suppressed(&path.join(rel)));
+                modified.retain(|rel| !guard.is_suppressed(&path.join(rel)));
+                removed.retain(|rel| !guard.is_suppressed(&path.join(rel)));
+                if added.is_empty() && modified.is_empty() && removed.is_empty() {
+                    continue;
+                }
                 if tx
                     .send(FolderChangeEvent {
                         folder_id: folder_id.clone(),
@@ -128,7 +136,7 @@ fn snapshot_dir(root: &Path) -> BTreeMap<String, (u64, i64)> {
             continue;
         };
         let rel_str = rel.to_string_lossy().replace('\\', "/");
-        if rel_str.contains(".sync-conflict-") || ignore_rules.is_ignored(&rel_str, false) {
+        if is_internal_sync_artifact(&rel_str) || ignore_rules.is_ignored(&rel_str, false) {
             continue;
         }
         if let Ok(meta) = entry.metadata() {

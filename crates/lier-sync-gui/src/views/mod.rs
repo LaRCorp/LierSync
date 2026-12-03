@@ -3,6 +3,7 @@
 pub mod about;
 pub mod channels;
 pub mod clipboard;
+pub mod folder_sync;
 pub mod logs_drawer;
 pub mod overlays;
 pub mod quick_send;

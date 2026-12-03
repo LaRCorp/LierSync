@@ -1,12 +1,12 @@
 <div align="center">
   <img src="crates/lier-sync-gui/assets/logo_128.png" width="96" height="96" alt="LierSync Logo" />
-  <h1>⚡🔄 LierSync v1.3 — Быстрая P2P-синхронизация файлов и буфера</h1>
-  <p><strong>Нативный кроссплатформенный клиент для ПК (Windows / Linux), CLI и Android для передачи файлов, синхронизации папок и общего буфера обмена на Rust</strong></p>
+  <h1>⚡🔄 LierSync v1.4 — Быстрая P2P-синхронизация файлов и буфера</h1>
+  <p><strong>Нативный кроссплатформенный клиент для ПК (Windows / Linux), CLI и Android для передачи файлов, разовой и фоновой синхронизации папок (Локально / P2P / FTP / USB MTP) и общего буфера обмена на Rust</strong></p>
 
   <p>
     <a href="README.md"><img src="https://img.shields.io/badge/Язык-Русский-8B0000?style=flat-square" alt="Русский" /></a>
     <a href="README_EN.md"><img src="https://img.shields.io/badge/Language-English-39C5BB?style=flat-square" alt="English" /></a>
-    <a href="https://github.com/LaRCorp/LierSync/releases"><img src="https://img.shields.io/badge/release-v1.3-39C5BB?style=flat-square" alt="Release v1.3" /></a>
+    <a href="https://github.com/LaRCorp/LierSync/releases"><img src="https://img.shields.io/badge/release-v1.4-39C5BB?style=flat-square" alt="Release v1.4" /></a>
     <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20%7C%20Android-8B0000?style=flat-square" alt="Windows | Linux | Android" />
     <img src="https://img.shields.io/badge/Rust-2024%20%7C%20iced%200.14%20%7C%20Jetpack%20Compose-39C5BB?style=flat-square" alt="Rust + iced + Jetpack Compose" />
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPLv3-10b981?style=flat-square" alt="GPLv3 License" /></a>
@@ -19,10 +19,27 @@
 
 ---
 
+## Новое в v1.4
+
+- 📂 **Разовая синхронизация папок (ПК и Android):** новая вкладка **«Разовая синхр.»** (`Ctrl+2` на ПК и вкладка **«Разовая»** в APK) для сравнения и пакетной синхронизации двух папок без постоянного фонового демона — с выбором **Двусторонняя** / **Зеркало (вправо/влево)**, точным сравнением **SHA-256**, диалогом разрешения конфликтов (`.sync-conflict`) и обязательным подтверждением удалений.
+- 📱🔌 **Синхронизация ПК ↔ Телефон по любой связи + встроенный FTP-сервер:**
+  - **Локально** — сравнение и зеркалирование двух папок на диске/флешке.
+  - **Пир LierSync (P2P)** — зашифрованный обмен файлами (`ChaCha20-Poly1305`) между ПК и другими устройствами с LierSync.
+  - **FTP-клиент и встроенный FTP-сервер** — асинхронный FTP-клиент (`EPSV`/`PASV`, `MLSD`/`LIST`, `MDTM`/`MFMT`, `REST`, `STOR`/`RETR`/`DELE`/`RNTO`) и **встроенный FTP-сервер** на ПК, Android и в CLI (`ftp-serve`), чтобы быстро поднять раздачу папки по Wi-Fi или USB-модему.
+  - **Телефон по USB (MTP / WPD)** — нативная интеграция с Windows Portable Devices (`IPortableDeviceManager`/`IPortableDevice`) для прямой синхронизации по USB-кабелю.
+- 🎛️ **Удобные фильтры, галочки групп и массовое управление:**
+  - Комбинируемые фильтры по статусу/направлению (`К выполнению`, `→ Вправо`, `← Влево`, `Новее слева/справа`, `Перемещённые`, `Конфликты`, `Удаления`, `Отключённые`), подпапке и формату файла + умный поиск со словами-исключениями (`flac !live`).
+  - **Галочки групп**, **мастер-галочка по текущему фильтру** и индивидуальные галочки с запоминанием действий (можно одной галочкой отключить нужную категорию или отфильтрованные треки, пока остальные фильтры продолжают работать).
+  - Выделение диапазона **`Shift + клик`** и панель массовых действий (`→ Вправо`, `← Влево`, `=> Перенос`, `!= Оба`, `× Пропуск`, `Удал. Л/П`, `↺ Пресет`), а также пагинация по 250 строк на ПК для плавной работы с библиотеками из 4 000+ треков.
+- 🔎 **Поиск перемещённых/легаси-версий и защита от петель:** автоматическое сопоставление переименованных/перенесённых в подпапки файлов по размеру + SHA-256 (`MoveRight` / `RNTO`), сохранение исходного `mtime` на всех транспортах (`std::fs::File::set_modified`, P2P `file_mtime`, FTP `MFMT`/`MDTM`, кэш SAF на Android), staging через `.liersync_part` и **подавление эха** (`SyncEchoGuard`), чтобы свежесинхронизированные файлы не перетирали старые и не вызывали повторных синхронизаций.
+- ⏯️ **Пауза, докачка и устойчивость к обрыву сети + двусторонняя обратная связь:** кнопки **Пауза / Продолжить / Отмена** и живой прогресс (`файлы`, `байты`, `скорость/с`) на ПК и Android, отображение входящей/исходящей активности на принимающей стороне (P2P + FTP-сервер), байтовая докачка `.liersync_part` (`REST` / `resume_offset`), авто-ожидание сети до ~45 с и чекпоинт `.liersync-resume.json` с баннером продолжения без повторного сканирования.
+- ⚡ **Ускорение сканирования и передачи + единственный экземпляр на ПК:** кэши `(size, mtime) -> sha256` (`.liersync-scan-cache.json`, `.liersync-merkle-cache.json`), многопоточное хеширование по ядрам CPU (`2..=6` потоков), параллельное зеркалирование Android SAF, `TCP_NODELAY` + 512 КБ сокетные буферы, 256 КБ чанки, 8-блочный пайплайнинг Merkle и параллельная передача файлов (до 4 потоков Локально/P2P, до 2 для FTP); на ПК запрещён повторный запуск второго процесса (`SingleInstanceGuard`).
+- 💻 **CLI команды `folder-compare`, `folder-sync`, `ftp-serve`, `mtp-devices`:** поддержка локальных путей, `ftp://[user[:pass]@]host[:port]/path` и `mtp://<index_or_id>/path`.
+
 ## Новое в v1.3
 
 - ⚡ **Реактивный Iced 0.14 UI:** полный отказ от 250мс поллинга (переход на `Subscription::run_with` потоки для событий ядра, UI и трея), модульная архитектура (`theme.rs`, `system.rs`, `views/*`), переключатель тем (**Тёмная / Светлая / Системная**) и сворачиваемая панель логов.
-- 🎯 **Drag & Drop оверлей, тосты и горячие клавиши:** подсветка окна при наведении файлов, всплывающие тосты с автоскрытием, системные уведомления при приёме в фоне и шорткаты (`Ctrl+1..6`, `Ctrl+V`, `Ctrl+Enter`, `Esc`).
+- 🎯 **Drag & Drop оверлей, тосты и горячие клавиши:** подсветка окна при наведении файлов, всплывающие тосты с автоскрытием, системные уведомления при приёме в фоне и шорткаты (`Ctrl+1..7`, `Ctrl+V`, `Ctrl+Enter`, `Esc`).
 - ⏯️ **Управление передачей и телеметрия:** прогресс по каждому файлу + общий прогресс, скорость (`МБ/с`), расчёт `ETA`, кнопки **Пауза / Продолжить / Отмена**, опциональное **подтверждение входящих файлов**, поиск и фильтры в истории передач + кнопка **«Повторить»**.
 - 🧩 **`.liersyncignore`, конфликты и предпросмотр буфера:** фильтрация файлов при Merkle-синхронизации и наблюдении, выбор политики конфликтов (`Создавать копию` / `Оставлять локальный` / `Брать удалённый`), предпросмотр текста и PNG-картинок в буфере обмена.
 - 🪟 **Интеграция с Windows (SendTo + автозапуск):** добавление/удаление `LierSync` в меню Проводника **ПКМ → Отправить → LierSync** (с иконкой и пересылкой файлов в уже запущенное окно через локальный мост `:8768`), мгновенный автозапуск ОС напрямую через Win32 Registry API (`--minimized`).
@@ -81,6 +98,12 @@ cargo run -p lier-sync-cli -- sync --from 192.168.1.50:47789 --folder-id default
 
 # Отправка текущего буфера обмена
 cargo run -p lier-sync-cli -- clipboard --to 192.168.1.50:47789
+
+# Разовая синхронизация папок (локально, FTP или USB MTP)
+cargo run -p lier-sync-cli -- mtp-devices
+cargo run -p lier-sync-cli -- folder-compare --left "C:\Music" --right "ftp://192.168.43.1:2121/Music" --hash
+cargo run -p lier-sync-cli -- folder-sync --left "C:\Music" --right "ftp://192.168.43.1:2121/Music" --preset two-way
+cargo run -p lier-sync-cli -- ftp-serve --dir "C:\Music" --port 2121
 ```
 
 ---
@@ -100,22 +123,29 @@ LierSync/
 │   │       ├── config.rs           # Конфигурация AppConfig, TrustedPeer, история, папки
 │   │       ├── discovery.rs        # UDP multicast/broadcast обнаружение пиров (с power_save режимом)
 │   │       ├── ecosystem.rs        # Локальный HTTP-мост (:8768) и single-instance очередь файлов
+│   │       ├── folder_sync.rs      # Двухпанельное сравнение, кэш хэшей, параллельная локальная синхр.
+│   │       ├── fs_guard.rs         # SyncEchoGuard, сохранение mtime, staging .liersync_part, TCP-тюнинг
+│   │       ├── ftp_server.rs       # Встроенный асинхронный FTP-сервер (MLSD, MDTM/MFMT, REST, события)
+│   │       ├── ftp_sync.rs         # FTP-клиент (EPSV/PASV, REST докачка, MFMT, 2 параллельных потока)
 │   │       ├── identity.rs         # Идентификатор узла и путь Downloads\LierSync
 │   │       ├── ignore.rs           # Фильтрация .liersyncignore (gitignore-правила)
-│   │       ├── merkle.rs           # Блочное хеширование 128 КБ, diff и политики конфликтов
+│   │       ├── merkle.rs           # Блочное хеширование 128 КБ с кэшем, diff и политики конфликтов
+│   │       ├── mtp_sync.rs         # Интеграция Windows Portable Devices (USB MTP)
 │   │       ├── protocol.rs         # Бинарный протокол сообщений, шифрования и сопряжения
+│   │       ├── resume.rs           # Чекпоинт .liersync-resume.json и авто-восстановление при обрыве сети
 │   │       ├── security.rs         # X25519 + ChaCha20-Poly1305, PIN-сопряжение, QR URI/PNG
-│   │       ├── transport.rs        # TCP P2P-сервер, Quick Send (Pause/Cancel), подтверждение, буфер
-│   │       └── watcher.rs          # Наблюдатель изменений файлов (добавлено/изменено/удалено)
+│   │       ├── transport.rs        # TCP P2P-сервер, Quick Send, 4-потоковая P2P синхронизация, пайплайнинг
+│   │       └── watcher.rs          # Наблюдатель изменений файлов с подавлением эха SyncEchoGuard
 │   ├── lier-sync-cli/              # Консольный клиент и headless-сервер
 │   ├── lier-sync-gui/              # Нативное десктоп-приложение (iced 0.14 + трей + Win32 Registry/SendTo)
+│   │   └── src/views/folder_sync.rs # Вкладка разовой синхронизации (фильтры, галочки, батчи, FTP-сервер)
 │   └── lier-sync-android/          # Мост JNI для Android-приложения
 ├── mobile/                         # Android-клиент (Kotlin + Jetpack Compose)
 │   ├── app/src/main/
 │   │   ├── java/org/larevole/liersync/
 │   │   │   ├── nativebridge/       # LierSyncNative.kt (JNI-вызовы в Rust)
-│   │   │   ├── service/            # LierSyncService, BluetoothSyncManager, TileService
-│   │   │   └── ui/                 # MainActivity, QrScannerActivity, ShareReceiverActivity, ClipboardSyncActivity
+│   │   │   ├── service/            # LierSyncService (параллельный SAF-кэш, FileObserver), Bluetooth, TileService
+│   │   │   └── ui/                 # MainActivity, OneTimeSyncTab, QrScannerActivity, ShareReceiverActivity
 │   │   └── AndroidManifest.xml
 │   ├── build_rust_android.ps1      # Сборка .so библиотек через cargo-ndk
 │   └── build.gradle.kts

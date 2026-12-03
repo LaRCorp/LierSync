@@ -1,6 +1,10 @@
 // LierSync — Copyright (C) 2026 LaRevole (LaRCorp) — GPL-3.0-only
 
 use crate::error::Result;
+use crate::fs_guard::{
+    global_echo_guard, is_internal_sync_artifact, parallel_map_results, promote_part_file,
+    temp_part_path,
+};
 use crate::ignore::IgnoreRules;
 use chrono::Local;
 use serde::{Deserialize, Serialize};
@@ -53,11 +57,11 @@ pub fn hash_bytes(data: &[u8]) -> String {
     format!("{:x}", hasher.finalize())
 }
 
-/// Compute SHA-256 hex digest of an entire file.
+/// Compute SHA-256 hex digest of an entire file using a large sequential read buffer.
 pub fn hash_file(path: &Path) -> Result<String> {
     let mut file = File::open(path)?;
     let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; CHUNK_SIZE];
+    let mut buf = vec![0u8; 512 * 1024];
     loop {
         let n = file.read(&mut buf)?;
         if n == 0 {
@@ -68,9 +72,11 @@ pub fn hash_file(path: &Path) -> Result<String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
-/// Build a Merkle tree over `root_dir`, hashing files in 128 KiB chunks.
+const MERKLE_CACHE_FILE: &str = ".liersync-merkle-cache.json";
+
+/// Build a Merkle tree over `root_dir`, reusing unchanged `(size, mtime)` entries and hashing misses in parallel.
 pub fn build_merkle_tree(root_dir: &Path) -> Result<MerkleTree> {
-    let mut files = BTreeMap::new();
+    let mut files: BTreeMap<String, FileEntry> = BTreeMap::new();
 
     if !root_dir.exists() {
         return Ok(MerkleTree {
@@ -80,7 +86,13 @@ pub fn build_merkle_tree(root_dir: &Path) -> Result<MerkleTree> {
     }
 
     let ignore_rules = IgnoreRules::load_for_dir(root_dir);
+    let cache_path = root_dir.join(MERKLE_CACHE_FILE);
+    let cached: BTreeMap<String, FileEntry> = fs::read_to_string(&cache_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
 
+    let mut pending: Vec<(String, PathBuf, u64, i64)> = Vec::new();
     for entry in WalkDir::new(root_dir)
         .follow_links(false)
         .into_iter()
@@ -94,7 +106,7 @@ pub fn build_merkle_tree(root_dir: &Path) -> Result<MerkleTree> {
             Ok(p) => normalize_rel_path(p),
             Err(_) => continue,
         };
-        if rel.contains(".sync-conflict-") || ignore_rules.is_ignored(&rel, false) {
+        if is_internal_sync_artifact(&rel) || ignore_rules.is_ignored(&rel, false) {
             continue;
         }
 
@@ -107,17 +119,40 @@ pub fn build_merkle_tree(root_dir: &Path) -> Result<MerkleTree> {
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
 
-        let (file_hash, chunks) = hash_file_chunks(path)?;
-        files.insert(
-            rel.clone(),
-            FileEntry {
-                rel_path: rel,
-                size,
-                mtime,
+        if let Some(hit) = cached.get(&rel)
+            && hit.size == size
+            && hit.mtime == mtime
+        {
+            files.insert(rel, hit.clone());
+        } else {
+            pending.push((rel, path.to_path_buf(), size, mtime));
+        }
+    }
+
+    let dirty_cache = !pending.is_empty() || cached.len() != files.len();
+    if !pending.is_empty() {
+        let hashed = parallel_map_results(pending, |(rel, path, size, mtime)| {
+            let (file_hash, chunks) = hash_file_chunks(path)?;
+            Ok(FileEntry {
+                rel_path: rel.clone(),
+                size: *size,
+                mtime: *mtime,
                 file_hash,
                 chunks,
-            },
-        );
+            })
+        })?;
+        for fe in hashed {
+            files.insert(fe.rel_path.clone(), fe);
+        }
+    }
+
+    if dirty_cache && !files.is_empty() {
+        let part = temp_part_path(&cache_path);
+        if let Ok(bytes) = serde_json::to_vec(&files)
+            && fs::write(&part, bytes).is_ok()
+        {
+            let _ = promote_part_file(&part, &cache_path, 0);
+        }
     }
 
     let mut root_hasher = Sha256::new();
@@ -268,6 +303,7 @@ pub fn write_chunk(dest_path: &Path, chunk_index: usize, data: &[u8]) -> Result<
     if let Some(parent) = dest_path.parent() {
         fs::create_dir_all(parent)?;
     }
+    global_echo_guard().record_write(dest_path);
     let mut file = fs::OpenOptions::new()
         .create(true)
         .write(true)

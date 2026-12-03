@@ -7,10 +7,16 @@ pub mod config;
 pub mod discovery;
 pub mod ecosystem;
 pub mod error;
+pub mod folder_sync;
+pub mod fs_guard;
+pub mod ftp_server;
+pub mod ftp_sync;
 pub mod identity;
 pub mod ignore;
 pub mod merkle;
+pub mod mtp_sync;
 pub mod protocol;
+pub mod resume;
 pub mod security;
 pub mod transport;
 pub mod watcher;
@@ -40,19 +46,46 @@ pub use ecosystem::{
     start_ecosystem_bridge, try_forward_paths_to_running_instance,
 };
 pub use error::{LierError, Result};
+pub use folder_sync::{
+    ComparisonCounts, ComparisonItem, ComparisonResult, DiffStatus, FolderFileInfo,
+    FolderSyncProgress, FolderSyncReport, SyncAction, SyncPreset, apply_preset, compare_folders,
+    compare_folders_local_smart, default_action_for, detect_moved_and_legacy_files,
+    execute_sync_local, execute_sync_local_tracked, find_size_matched_candidate_paths,
+    resolve_effective_action, scan_folder,
+};
+pub use fs_guard::{
+    SyncEchoGuard, copy_file_with_mtime, get_file_mtime, global_echo_guard,
+    is_internal_sync_artifact, promote_part_file, set_file_mtime, temp_part_path,
+};
+pub use ftp_server::{
+    FtpServerConfig, FtpServerEvent, FtpServerHandle, start_ftp_server,
+    start_ftp_server_with_events,
+};
+pub use ftp_sync::{
+    FtpDirEntry, FtpTargetConfig, compare_folders_ftp, execute_sync_ftp,
+    execute_sync_ftp_tracked,
+};
 pub use identity::DeviceIdentity;
 pub use ignore::{IGNORE_FILE_NAME, IgnoreRules, glob_match};
 pub use merkle::{
     CHUNK_SIZE, ConflictResolutionPolicy, MerkleTree, SyncPreview, build_merkle_tree, diff_trees,
     hash_bytes, hash_file, preview_sync,
 };
+pub use mtp_sync::{
+    MtpDeviceInfo, compare_folders_mtp, execute_sync_mtp, list_mtp_devices, normalize_mtp_segments,
+};
 pub use security::{
     PairingPayload, SecurityManager, SecurityPolicy, SessionCipher, StreamRole, build_pairing_uri,
     generate_pairing_pin, generate_qr_png, parse_pairing_uri,
 };
+pub use resume::{
+    RESUME_CHECKPOINT_FILE, SyncCheckpoint, SyncResumeTarget, execute_sync_resumable,
+    is_recoverable_network_error,
+};
 pub use transport::{
     BatchItem, CoreEvent, DEFAULT_P2P_PORT, RemoteClipboardPayload, ServerOptions,
     SharedFolderRegistry, TransferControl, TransferProgress, compare_folder_with_peer,
+    compare_folders_remote, execute_sync_remote, execute_sync_remote_tracked,
     expand_paths_for_send, fetch_clipboard_from_peer, fetch_clipboard_payload_from_peer,
     pair_with_peer, ping_peer, push_folder_to_peer, send_clipboard_image_png, send_clipboard_text,
     send_quick_batch, send_quick_batch_controlled, send_quick_file, start_p2p_server,

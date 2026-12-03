@@ -33,7 +33,10 @@ import androidx.compose.runtime.Immutable
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
@@ -41,6 +44,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
@@ -181,6 +185,13 @@ object LierSyncState {
 
     private val _pendingShareFiles = MutableStateFlow<List<String>>(emptyList())
     val pendingShareFiles = _pendingShareFiles.asStateFlow()
+
+    private val _remoteActivity = MutableStateFlow<String?>(null)
+    val remoteActivity = _remoteActivity.asStateFlow()
+
+    fun setRemoteActivity(msg: String?) {
+        _remoteActivity.value = msg
+    }
 
     fun addPendingShareFiles(paths: List<String>) {
         _pendingShareFiles.value = (_pendingShareFiles.value + paths).distinct()
@@ -708,6 +719,31 @@ class LierSyncService : Service() {
                         }
                         is MobileEvent.SyncActivity -> {
                             LierSyncState.addLog("[${ev.folderId}] ${ev.message}")
+                            LierSyncState.setRemoteActivity("[${ev.folderId}] ${ev.message}")
+                        }
+                        is MobileEvent.TransferActivity -> {
+                            val l = LierSyncState.language.value
+                            val arrow = when (ev.direction) {
+                                "in" -> tr(l, "Приём <-", "Receiving <-")
+                                "out" -> tr(l, "Отдача ->", "Sending ->")
+                                "del" -> tr(l, "Удалено", "Deleted")
+                                "move" -> tr(l, "Перемещено", "Moved")
+                                else -> ev.direction
+                            }
+                            val sizePart = if (ev.totalBytes > 0L) {
+                                "${ev.bytes / 1024} / ${ev.totalBytes / 1024} KB"
+                            } else if (ev.bytes > 0L) {
+                                "${ev.bytes / 1024} KB"
+                            } else ""
+                            val banner = if (sizePart.isNotEmpty()) {
+                                "${ev.peer}: $arrow ${ev.relPath} ($sizePart)"
+                            } else {
+                                "${ev.peer}: $arrow ${ev.relPath}"
+                            }
+                            LierSyncState.setRemoteActivity(banner)
+                            if (ev.completed) {
+                                LierSyncState.addLog(banner)
+                            }
                         }
                         is MobileEvent.PeerPaired -> {
                             val l = LierSyncState.language.value
@@ -874,7 +910,8 @@ class LierSyncService : Service() {
             val observer = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 object : FileObserver(dir, mask) {
                     override fun onEvent(event: Int, path: String?) {
-                        if (path != null && (path.contains(".sync-conflict-") || path.startsWith(".liersync"))) return
+                        if (path != null && (path.contains(".sync-conflict-") || path.contains(".liersync_part") || path.startsWith(".liersync"))) return
+                        if (path != null && LierSyncNative.isPathSuppressed(File(dir, path).absolutePath)) return
                         dirtyFolders.add(fid)
                         wakeChannel.trySend(Unit)
                     }
@@ -883,7 +920,8 @@ class LierSyncService : Service() {
                 @Suppress("DEPRECATION")
                 object : FileObserver(dir.absolutePath, mask) {
                     override fun onEvent(event: Int, path: String?) {
-                        if (path != null && (path.contains(".sync-conflict-") || path.startsWith(".liersync"))) return
+                        if (path != null && (path.contains(".sync-conflict-") || path.contains(".liersync_part") || path.startsWith(".liersync"))) return
+                        if (path != null && LierSyncNative.isPathSuppressed(File(dir, path).absolutePath)) return
                         dirtyFolders.add(fid)
                         wakeChannel.trySend(Unit)
                     }
@@ -1365,17 +1403,24 @@ class LierSyncService : Service() {
          */
         fun resolvePickedFolder(context: Context, treeUri: Uri, folderId: String): Pair<String, String?> {
             val docId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull().orEmpty()
-            if (docId.startsWith("primary:")) {
-                val rel = docId.removePrefix("primary:").trimStart('/')
-                @Suppress("DEPRECATION")
-                val direct = if (rel.isEmpty()) {
-                    Environment.getExternalStorageDirectory()
-                } else {
-                    File(Environment.getExternalStorageDirectory(), rel)
+            val candidate: File? = when {
+                docId.startsWith("primary:") -> {
+                    val rel = docId.removePrefix("primary:").trimStart('/')
+                    @Suppress("DEPRECATION")
+                    if (rel.isEmpty()) Environment.getExternalStorageDirectory()
+                    else File(Environment.getExternalStorageDirectory(), rel)
                 }
-                val canDirect = (direct.exists() || direct.mkdirs()) && direct.canRead() && direct.canWrite()
+                docId.startsWith("raw:") -> File(docId.removePrefix("raw:"))
+                else -> null
+            }
+            if (candidate != null) {
+                val listed = runCatching { candidate.listFiles() }.getOrNull()
+                val canDirect = (candidate.exists() || candidate.mkdirs()) &&
+                    candidate.canRead() &&
+                    candidate.canWrite() &&
+                    listed != null
                 if (canDirect) {
-                    return direct.absolutePath to null
+                    return candidate.absolutePath to null
                 }
             }
             val mirrorDir = File(context.filesDir, "LierSync_SAF/${folderId.ifBlank { "default" }}").apply {
@@ -1418,18 +1463,139 @@ class LierSyncService : Service() {
             return LierSyncNative.compareFolderJson(folder.remoteAddr, folder.id, folder.dirPath)
         }
 
-        private fun mirrorSafToLocal(context: Context, treeUri: Uri, localRoot: File) {
+        private data class SafEntryMeta(
+            val safSize: Long,
+            val safMtimeMs: Long,
+            val localMtimeMs: Long
+        )
+
+        private const val SAF_META_FILE = ".liersync-saf-meta.json"
+
+        private fun loadSafMeta(localRoot: File): MutableMap<String, SafEntryMeta> {
+            val map = ConcurrentHashMap<String, SafEntryMeta>()
+            val f = File(localRoot, SAF_META_FILE)
+            if (!f.isFile) return map
             runCatching {
-                val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
-                mirrorSafDirToLocal(context, treeUri, rootDocId, localRoot)
+                val obj = JSONObject(f.readText())
+                val keys = obj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    val v = obj.optJSONObject(k) ?: continue
+                    map[k] = SafEntryMeta(
+                        safSize = v.optLong("s"),
+                        safMtimeMs = v.optLong("sm"),
+                        localMtimeMs = v.optLong("lm")
+                    )
+                }
+            }
+            return map
+        }
+
+        private fun saveSafMeta(localRoot: File, map: Map<String, SafEntryMeta>) {
+            runCatching {
+                val obj = JSONObject()
+                for ((k, v) in map) {
+                    obj.put(
+                        k,
+                        JSONObject().apply {
+                            put("s", v.safSize)
+                            put("sm", v.safMtimeMs)
+                            put("lm", v.localMtimeMs)
+                        }
+                    )
+                }
+                val tmp = File(localRoot, "$SAF_META_FILE.liersync_part")
+                tmp.writeText(obj.toString())
+                val target = File(localRoot, SAF_META_FILE)
+                if (target.exists()) target.delete()
+                tmp.renameTo(target)
             }
         }
 
-        private fun mirrorSafDirToLocal(
+        private fun querySafDocMeta(context: Context, docUri: Uri): Pair<Long, Long>? {
+            val proj = arrayOf(
+                DocumentsContract.Document.COLUMN_SIZE,
+                DocumentsContract.Document.COLUMN_LAST_MODIFIED
+            )
+            return runCatching {
+                context.contentResolver.query(docUri, proj, null, null, null)?.use { c ->
+                    if (c.moveToFirst()) {
+                        val sIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+                        val mIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
+                        val sz = if (sIdx >= 0) c.getLong(sIdx) else -1L
+                        val md = if (mIdx >= 0) c.getLong(mIdx) else 0L
+                        sz to md
+                    } else null
+                }
+            }.getOrNull()
+        }
+
+        private data class SafCopyInTask(
+            val fileUri: Uri,
+            val target: File,
+            val relPath: String,
+            val safSize: Long,
+            val safMod: Long
+        )
+
+        private data class SafWriteOutTask(
+            val entry: File,
+            val destUri: Uri,
+            val relPath: String
+        )
+
+        @OptIn(ExperimentalCoroutinesApi::class)
+        private val safPool = Dispatchers.IO.limitedParallelism(3)
+
+        fun mirrorSafToLocal(context: Context, treeUri: Uri, localRoot: File) {
+            runCatching {
+                val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
+                val metaMap = loadSafMeta(localRoot)
+                val tasks = mutableListOf<SafCopyInTask>()
+                collectSafDirToLocal(context, treeUri, rootDocId, localRoot, "", metaMap, tasks)
+                if (tasks.isNotEmpty()) {
+                    runBlocking(safPool) {
+                        tasks.map { task ->
+                            async {
+                                val part = File(task.target.parentFile, "${task.target.name}.liersync_part")
+                                val copiedOk = runCatching {
+                                    context.contentResolver.openInputStream(task.fileUri)?.use { input ->
+                                        part.outputStream().buffered(256 * 1024).use { out ->
+                                            input.copyTo(out, 256 * 1024)
+                                        }
+                                        true
+                                    } ?: false
+                                }.getOrDefault(false)
+                                if (copiedOk) {
+                                    if (task.target.exists()) task.target.delete()
+                                    part.renameTo(task.target)
+                                    if (task.safMod > 0L) {
+                                        task.target.setLastModified(task.safMod)
+                                    }
+                                    metaMap[task.relPath] = SafEntryMeta(
+                                        safSize = if (task.safSize >= 0) task.safSize else task.target.length(),
+                                        safMtimeMs = task.safMod,
+                                        localMtimeMs = task.target.lastModified()
+                                    )
+                                } else {
+                                    part.delete()
+                                }
+                            }
+                        }.awaitAll()
+                    }
+                    saveSafMeta(localRoot, metaMap)
+                }
+            }
+        }
+
+        private fun collectSafDirToLocal(
             context: Context,
             treeUri: Uri,
             parentDocId: String,
-            localDir: File
+            localDir: File,
+            relPrefix: String,
+            metaMap: Map<String, SafEntryMeta>,
+            tasks: MutableList<SafCopyInTask>
         ) {
             localDir.mkdirs()
             val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
@@ -1449,25 +1615,40 @@ class LierSyncService : Service() {
                 while (cursor.moveToNext()) {
                     val docId = if (idIdx >= 0) cursor.getString(idIdx) else continue
                     val name = if (nameIdx >= 0) cursor.getString(nameIdx) else continue
-                    if (name.startsWith(".liersync") || name.isBlank()) continue
+                    if (name.startsWith(".liersync") || name.contains(".liersync_part") || name.isBlank()) continue
                     val mime = if (mimeIdx >= 0) cursor.getString(mimeIdx) else ""
+                    val relPath = if (relPrefix.isEmpty()) name else "$relPrefix/$name"
                     if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
-                        mirrorSafDirToLocal(context, treeUri, docId, File(localDir, name))
+                        collectSafDirToLocal(context, treeUri, docId, File(localDir, name), relPath, metaMap, tasks)
                     } else {
                         val safMod = if (modIdx >= 0) cursor.getLong(modIdx) else 0L
                         val safSize = if (sizeIdx >= 0) cursor.getLong(sizeIdx) else -1L
                         val target = File(localDir, name)
-                        val needsCopy = !target.exists() ||
-                            (safMod > target.lastModified() + 1500L) ||
-                            (safSize >= 0 && safSize != target.length() && safMod >= target.lastModified() - 1500L)
+                        val tracked = metaMap[relPath]
+                        // Skip SAF->local copy if SAF entry matches our last synced snapshot;
+                        // prevents Android SAF's creation timestamp (=now) from clobbering PC mtime!
+                        val matchesTrackedSaf = tracked != null &&
+                            target.exists() &&
+                            (safSize < 0 || tracked.safSize == safSize) &&
+                            kotlin.math.abs(tracked.safMtimeMs - safMod) <= 2500L &&
+                            (safSize < 0 || target.length() == safSize)
+                        val needsCopy = if (matchesTrackedSaf) {
+                            false
+                        } else {
+                            !target.exists() ||
+                                (safMod > target.lastModified() + 1500L) ||
+                                (safSize >= 0 && safSize != target.length() && safMod >= target.lastModified() - 1500L)
+                        }
                         if (needsCopy) {
-                            val fileUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
-                            context.contentResolver.openInputStream(fileUri)?.use { input ->
-                                target.outputStream().use { out -> input.copyTo(out) }
-                            }
-                            if (safMod > 0L) {
-                                target.setLastModified(safMod)
-                            }
+                            tasks.add(
+                                SafCopyInTask(
+                                    fileUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId),
+                                    target = target,
+                                    relPath = relPath,
+                                    safSize = safSize,
+                                    safMod = safMod
+                                )
+                            )
                         }
                     }
                 }
@@ -1520,26 +1701,55 @@ class LierSyncService : Service() {
             return map
         }
 
-        private fun mirrorLocalToSaf(context: Context, localRoot: File, treeUri: Uri) {
+        fun mirrorLocalToSaf(context: Context, localRoot: File, treeUri: Uri) {
             runCatching {
                 val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
-                mirrorLocalDirToSaf(context, localRoot, treeUri, rootDocId)
+                val metaMap = loadSafMeta(localRoot)
+                val tasks = mutableListOf<SafWriteOutTask>()
+                collectLocalDirToSaf(context, localRoot, treeUri, rootDocId, "", metaMap, tasks)
+                if (tasks.isNotEmpty()) {
+                    val resolver = context.contentResolver
+                    runBlocking(safPool) {
+                        tasks.map { task ->
+                            async {
+                                runCatching {
+                                    resolver.openOutputStream(task.destUri, "wt")?.buffered(256 * 1024)?.use { out ->
+                                        task.entry.inputStream().buffered(256 * 1024).use { input ->
+                                            input.copyTo(out, 256 * 1024)
+                                        }
+                                    }
+                                    val postMeta = querySafDocMeta(context, task.destUri)
+                                    metaMap[task.relPath] = SafEntryMeta(
+                                        safSize = postMeta?.first ?: task.entry.length(),
+                                        safMtimeMs = postMeta?.second ?: System.currentTimeMillis(),
+                                        localMtimeMs = task.entry.lastModified()
+                                    )
+                                }
+                            }
+                        }.awaitAll()
+                    }
+                    saveSafMeta(localRoot, metaMap)
+                }
             }
         }
 
-        private fun mirrorLocalDirToSaf(
+        private fun collectLocalDirToSaf(
             context: Context,
             localDir: File,
             treeUri: Uri,
-            parentDocId: String
+            parentDocId: String,
+            relPrefix: String,
+            metaMap: Map<String, SafEntryMeta>,
+            tasks: MutableList<SafWriteOutTask>
         ) {
             val files = localDir.listFiles() ?: return
             val existing = listSafChildren(context, treeUri, parentDocId)
             val parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, parentDocId)
             val resolver = context.contentResolver
             for (entry in files) {
-                if (entry.name.startsWith(".liersync")) continue
+                if (entry.name.startsWith(".liersync") || entry.name.contains(".liersync_part")) continue
                 val child = existing[entry.name]
+                val relPath = if (relPrefix.isEmpty()) entry.name else "$relPrefix/${entry.name}"
                 if (entry.isDirectory) {
                     val subDocId = if (child != null && child.isDir) {
                         child.docId
@@ -1552,12 +1762,22 @@ class LierSyncService : Service() {
                         ) ?: continue
                         DocumentsContract.getDocumentId(created)
                     }
-                    mirrorLocalDirToSaf(context, entry, treeUri, subDocId)
+                    collectLocalDirToSaf(context, entry, treeUri, subDocId, relPath, metaMap, tasks)
                 } else if (entry.isFile) {
-                    val needsWrite = child == null ||
-                        child.isDir ||
-                        entry.lastModified() > child.lastModified + 1500L ||
-                        (entry.length() != child.size && entry.lastModified() >= child.lastModified)
+                    val tracked = metaMap[relPath]
+                    val alreadySyncedFromLocal = child != null &&
+                        !child.isDir &&
+                        tracked != null &&
+                        kotlin.math.abs(tracked.localMtimeMs - entry.lastModified()) <= 2000L &&
+                        child.size == entry.length()
+                    val needsWrite = if (alreadySyncedFromLocal) {
+                        false
+                    } else {
+                        child == null ||
+                            child.isDir ||
+                            entry.lastModified() > child.lastModified + 1500L ||
+                            (entry.length() != child.size && entry.lastModified() >= child.lastModified)
+                    }
                     if (needsWrite) {
                         val destUri = if (child != null && !child.isDir) {
                             child.uri
@@ -1568,9 +1788,7 @@ class LierSyncService : Service() {
                             DocumentsContract.createDocument(resolver, parentUri, mime, entry.name)
                                 ?: continue
                         }
-                        resolver.openOutputStream(destUri, "wt")?.use { out ->
-                            entry.inputStream().use { input -> input.copyTo(out) }
-                        }
+                        tasks.add(SafWriteOutTask(entry = entry, destUri = destUri, relPath = relPath))
                     }
                 }
             }

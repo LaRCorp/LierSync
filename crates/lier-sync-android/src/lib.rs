@@ -2,14 +2,17 @@
 
 use jni::JNIEnv;
 use jni::objects::{JByteArray, JClass, JString};
-use jni::sys::{jint, jstring};
+use jni::sys::{jboolean, jint, jstring};
 use lier_sync_core::{
-    ClipboardGuard, CoreEvent, DEFAULT_P2P_PORT, DeviceIdentity, DiscoveryService,
-    RemoteClipboardPayload, SecurityManager, SecurityPolicy, SharedFolderRegistry, SyncDirection,
-    TrustedPeer, build_pairing_uri, compare_folder_with_peer, detect_local_ipv4s,
-    fetch_clipboard_payload_from_peer, generate_qr_png, pair_with_peer, parse_pairing_uri,
-    ping_peer, send_clipboard_image_png, send_clipboard_text, send_quick_batch,
-    start_p2p_server_secure, sync_folder_by_direction,
+    ClipboardGuard, ComparisonItem, CoreEvent, DEFAULT_P2P_PORT, DeviceIdentity, DiscoveryService,
+    FtpServerConfig, FtpServerEvent, FtpServerHandle, FtpTargetConfig, RemoteClipboardPayload,
+    SecurityManager, SecurityPolicy, SharedFolderRegistry, SyncCheckpoint, SyncDirection,
+    SyncPreset, SyncResumeTarget, TransferControl, TrustedPeer, build_pairing_uri,
+    compare_folder_with_peer, compare_folders_ftp, compare_folders_local_smart,
+    compare_folders_remote, detect_local_ipv4s, execute_sync_resumable,
+    fetch_clipboard_payload_from_peer, generate_qr_png, global_echo_guard, pair_with_peer,
+    parse_pairing_uri, ping_peer, send_clipboard_image_png, send_clipboard_text, send_quick_batch,
+    start_ftp_server_with_events, start_p2p_server_secure, sync_folder_by_direction,
 };
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -18,8 +21,22 @@ use std::sync::{Arc, Mutex, OnceLock};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 
+#[derive(Debug, Clone, Default, Serialize)]
+struct LiveSyncProgressDto {
+    running: bool,
+    paused: bool,
+    waiting_network: bool,
+    done_items: usize,
+    total_items: usize,
+    bytes_done: u64,
+    total_bytes: u64,
+    speed_bps: u64,
+    current_path: String,
+}
+
 struct AndroidNodeState {
     rt: Runtime,
+    app_files_dir: PathBuf,
     identity: DeviceIdentity,
     p2p_port: u16,
     receive_dir: PathBuf,
@@ -28,6 +45,9 @@ struct AndroidNodeState {
     clipboard_guard: ClipboardGuard,
     security: SecurityManager,
     events: Arc<Mutex<Vec<MobileEventDto>>>,
+    ftp_server: Mutex<Option<FtpServerHandle>>,
+    sync_control: Mutex<Option<TransferControl>>,
+    sync_progress: Arc<Mutex<LiveSyncProgressDto>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -54,6 +74,14 @@ enum MobileEventDto {
     SyncActivity {
         folder_id: String,
         message: String,
+    },
+    TransferActivity {
+        peer: String,
+        direction: String,
+        rel_path: String,
+        bytes: u64,
+        total_bytes: u64,
+        completed: bool,
     },
     PeerPaired {
         device_id: String,
@@ -250,6 +278,21 @@ pub extern "system" fn Java_org_larevole_liersync_nativebridge_LierSyncNative_in
                 CoreEvent::SyncActivity { folder_id, message } => {
                     MobileEventDto::SyncActivity { folder_id, message }
                 }
+                CoreEvent::TransferActivity {
+                    peer,
+                    direction,
+                    rel_path,
+                    bytes,
+                    total_bytes,
+                    completed,
+                } => MobileEventDto::TransferActivity {
+                    peer,
+                    direction,
+                    rel_path,
+                    bytes,
+                    total_bytes,
+                    completed,
+                },
                 CoreEvent::PeerPaired(peer) => MobileEventDto::PeerPaired {
                     device_id: peer.device_id,
                     device_name: peer.device_name,
@@ -287,6 +330,7 @@ pub extern "system" fn Java_org_larevole_liersync_nativebridge_LierSyncNative_in
 
     let _ = NODE.set(Arc::new(AndroidNodeState {
         rt,
+        app_files_dir: files_dir,
         identity,
         p2p_port: bound_port,
         receive_dir: rx_dir,
@@ -295,6 +339,9 @@ pub extern "system" fn Java_org_larevole_liersync_nativebridge_LierSyncNative_in
         clipboard_guard,
         security,
         events,
+        ftp_server: Mutex::new(None),
+        sync_control: Mutex::new(None),
+        sync_progress: Arc::new(Mutex::new(LiveSyncProgressDto::default())),
     }));
 
     ret_jstr(&mut env, &serde_json::to_string(&info).unwrap_or_default())
@@ -888,5 +935,688 @@ pub extern "system" fn Java_org_larevole_liersync_nativebridge_LierSyncNative_tr
 ) {
     if let Some(state) = NODE.get() {
         state.discovery.trigger_now();
+    }
+}
+
+fn parse_mobile_preset(raw: &str) -> SyncPreset {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "mirror_right" | "mirror-right" => SyncPreset::MirrorLeftToRight,
+        "mirror_left" | "mirror-left" => SyncPreset::MirrorRightToLeft,
+        _ => SyncPreset::TwoWay,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_larevole_liersync_nativebridge_LierSyncNative_startFtpServerJson(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    root_dir: JString<'_>,
+    port: jint,
+    username: JString<'_>,
+    password: JString<'_>,
+    read_only: jboolean,
+) -> jstring {
+    let Some(state) = NODE.get() else {
+        return ret_jstr(
+            &mut env,
+            "{\"ok\":false,\"error\":\"Node not initialized\"}",
+        );
+    };
+    let root_raw = jstr(&mut env, &root_dir);
+    let dir = if root_raw.trim().is_empty() {
+        state.receive_dir.clone()
+    } else {
+        PathBuf::from(root_raw.trim())
+    };
+    let port_u16 = port.clamp(1024, 65535) as u16;
+    let user = jstr(&mut env, &username);
+    let pass = jstr(&mut env, &password);
+    let ro = read_only != 0;
+
+    if let Ok(mut guard) = state.ftp_server.lock()
+        && let Some(prev) = guard.take()
+    {
+        prev.stop();
+    }
+
+    let cfg = FtpServerConfig {
+        bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port_u16),
+        root_dir: dir.clone(),
+        username: user,
+        password: pass,
+        read_only: ro,
+    };
+
+    let (ftp_tx, mut ftp_rx) = mpsc::channel::<FtpServerEvent>(128);
+    let events_sink = Arc::clone(&state.events);
+    state.rt.spawn(async move {
+        while let Some(ev) = ftp_rx.recv().await {
+            let dto = match ev {
+                FtpServerEvent::ClientConnected { peer } => MobileEventDto::SyncActivity {
+                    folder_id: "FTP".into(),
+                    message: format!("FTP connected: {peer}"),
+                },
+                FtpServerEvent::TransferProgress {
+                    peer,
+                    op,
+                    rel_path,
+                    bytes,
+                    total_bytes,
+                } => MobileEventDto::TransferActivity {
+                    peer: format!("FTP:{peer}"),
+                    direction: op,
+                    rel_path,
+                    bytes,
+                    total_bytes,
+                    completed: false,
+                },
+                FtpServerEvent::TransferCompleted {
+                    peer,
+                    op,
+                    rel_path,
+                    bytes,
+                } => MobileEventDto::TransferActivity {
+                    peer: format!("FTP:{peer}"),
+                    direction: op,
+                    rel_path,
+                    bytes,
+                    total_bytes: bytes,
+                    completed: true,
+                },
+                FtpServerEvent::ClientDisconnected { peer } => MobileEventDto::SyncActivity {
+                    folder_id: "FTP".into(),
+                    message: format!("FTP disconnected: {peer}"),
+                },
+            };
+            if let Ok(mut list) = events_sink.lock() {
+                if list.len() > 160 {
+                    list.drain(..40);
+                }
+                list.push(dto);
+            }
+        }
+    });
+
+    match state
+        .rt
+        .block_on(start_ftp_server_with_events(cfg, Some(ftp_tx)))
+    {
+        Ok(handle) => {
+            let actual_port = handle.addr().port();
+            let urls: Vec<String> = detect_local_ipv4s()
+                .into_iter()
+                .map(|ip| format!("ftp://{ip}:{actual_port}"))
+                .collect();
+            if let Ok(mut guard) = state.ftp_server.lock() {
+                *guard = Some(handle);
+            }
+            ret_jstr(
+                &mut env,
+                &serde_json::json!({
+                    "ok": true,
+                    "port": actual_port,
+                    "root_dir": dir.display().to_string(),
+                    "urls": urls,
+                })
+                .to_string(),
+            )
+        }
+        Err(e) => ret_jstr(
+            &mut env,
+            &serde_json::json!({ "ok": false, "error": e.to_string() }).to_string(),
+        ),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_larevole_liersync_nativebridge_LierSyncNative_stopFtpServer(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+) {
+    if let Some(state) = NODE.get()
+        && let Ok(mut guard) = state.ftp_server.lock()
+        && let Some(h) = guard.take()
+    {
+        h.stop();
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_larevole_liersync_nativebridge_LierSyncNative_getFtpServerStatusJson(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+) -> jstring {
+    let Some(state) = NODE.get() else {
+        return ret_jstr(&mut env, "{\"running\":false}");
+    };
+    let guard = state.ftp_server.lock().ok();
+    if let Some(Some(h)) = guard.as_deref()
+        && h.is_running()
+    {
+        let p = h.addr().port();
+        let urls: Vec<String> = detect_local_ipv4s()
+            .into_iter()
+            .map(|ip| format!("ftp://{ip}:{p}"))
+            .collect();
+        return ret_jstr(
+            &mut env,
+            &serde_json::json!({
+                "running": true,
+                "port": p,
+                "root_dir": h.root_dir().display().to_string(),
+                "urls": urls,
+            })
+            .to_string(),
+        );
+    }
+    ret_jstr(&mut env, "{\"running\":false}")
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_larevole_liersync_nativebridge_LierSyncNative_compareFoldersOnceJson(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    mode: JString<'_>,
+    left_dir: JString<'_>,
+    right_target: JString<'_>,
+    ftp_config_json: JString<'_>,
+    compute_hash: jboolean,
+    preset: JString<'_>,
+) -> jstring {
+    let Some(state) = NODE.get() else {
+        return ret_jstr(
+            &mut env,
+            "{\"ok\":false,\"error\":\"Node not initialized\"}",
+        );
+    };
+    let mode_str = jstr(&mut env, &mode);
+    let left_path = PathBuf::from(jstr(&mut env, &left_dir).trim());
+    let right_raw = jstr(&mut env, &right_target);
+    let ftp_raw = jstr(&mut env, &ftp_config_json);
+    let do_hash = compute_hash != 0;
+    let preset_val = parse_mobile_preset(&jstr(&mut env, &preset));
+
+    if !left_path.is_dir() {
+        return ret_jstr(
+            &mut env,
+            &serde_json::json!({
+                "ok": false,
+                "error": format!("Left folder not found: {}", left_path.display())
+            })
+            .to_string(),
+        );
+    }
+    if let Err(e) = std::fs::read_dir(&left_path) {
+        return ret_jstr(
+            &mut env,
+            &serde_json::json!({
+                "ok": false,
+                "error": format!(
+                    "No read access to '{}': {e}. Grant All-Files access or re-pick via Files.",
+                    left_path.display()
+                )
+            })
+            .to_string(),
+        );
+    }
+
+    let res = match mode_str.trim() {
+        "local" => {
+            let right_path = PathBuf::from(right_raw.trim());
+            compare_folders_local_smart(&left_path, &right_path, do_hash, preset_val)
+        }
+        "ftp" => {
+            let cfg: FtpTargetConfig = match serde_json::from_str(&ftp_raw) {
+                Ok(c) => c,
+                Err(e) => {
+                    return ret_jstr(
+                        &mut env,
+                        &serde_json::json!({ "ok": false, "error": format!("FTP config: {e}") })
+                            .to_string(),
+                    );
+                }
+            };
+            state
+                .rt
+                .block_on(compare_folders_ftp(&left_path, &cfg, do_hash, preset_val))
+        }
+        _ => {
+            // "peer": right_target JSON {"addr":"ip:port","remote_dir":"..."}
+            #[derive(Deserialize)]
+            struct PeerReq {
+                addr: String,
+                remote_dir: String,
+            }
+            let req: PeerReq = match serde_json::from_str(&right_raw) {
+                Ok(r) => r,
+                Err(e) => {
+                    return ret_jstr(
+                        &mut env,
+                        &serde_json::json!({ "ok": false, "error": format!("Peer config: {e}") })
+                            .to_string(),
+                    );
+                }
+            };
+            let Ok(addr) = req.addr.trim().parse::<SocketAddr>() else {
+                return ret_jstr(
+                    &mut env,
+                    "{\"ok\":false,\"error\":\"Invalid peer address\"}",
+                );
+            };
+            let id = state.identity.clone();
+            state.rt.block_on(compare_folders_remote(
+                addr,
+                &id,
+                &left_path,
+                req.remote_dir.trim(),
+                do_hash,
+                preset_val,
+            ))
+        }
+    };
+
+    match res {
+        Ok(cmp) => {
+            let counts = cmp.counts();
+            ret_jstr(
+                &mut env,
+                &serde_json::json!({
+                    "ok": true,
+                    "left_root": cmp.left_root,
+                    "right_root": cmp.right_root,
+                    "items": cmp.items,
+                    "counts": {
+                        "identical": counts.identical,
+                        "only_left": counts.only_left,
+                        "only_right": counts.only_right,
+                        "different": counts.different,
+                        "conflicts": counts.conflicts,
+                        "moved": counts.moved,
+                        "pending_deletes": counts.pending_deletes,
+                        "actionable": counts.actionable
+                    }
+                })
+                .to_string(),
+            )
+        }
+        Err(e) => ret_jstr(
+            &mut env,
+            &serde_json::json!({ "ok": false, "error": e.to_string() }).to_string(),
+        ),
+    }
+}
+
+fn run_android_resumable_sync(
+    state: &Arc<AndroidNodeState>,
+    target: SyncResumeTarget,
+    left_path: PathBuf,
+    right_target_str: String,
+    ftp_raw: String,
+    items: Vec<ComparisonItem>,
+    initial_completed: std::collections::BTreeSet<String>,
+) -> std::result::Result<lier_sync_core::FolderSyncReport, lier_sync_core::LierError> {
+    let ctrl = TransferControl::new();
+    if let Ok(mut guard) = state.sync_control.lock() {
+        *guard = Some(ctrl.clone());
+    }
+    let started = std::time::Instant::now();
+    let total_items = items
+        .iter()
+        .filter(|i| lier_sync_core::resolve_effective_action(i) != lier_sync_core::SyncAction::Skip)
+        .count();
+    if let Ok(mut p) = state.sync_progress.lock() {
+        *p = LiveSyncProgressDto {
+            running: true,
+            total_items,
+            ..Default::default()
+        };
+    }
+    let prog_sink = Arc::clone(&state.sync_progress);
+    let ctrl_prog = ctrl.clone();
+    let cp_path = SyncCheckpoint::default_path(&state.app_files_dir);
+
+    let res = state.rt.block_on(execute_sync_resumable(
+        &target,
+        &left_path,
+        &right_target_str,
+        &ftp_raw,
+        items,
+        Some(&cp_path),
+        initial_completed,
+        &ctrl,
+        move |prog| {
+            let elapsed = started.elapsed().as_secs_f64();
+            let speed_bps = if elapsed > 0.25 && prog.bytes_done > 0 {
+                (prog.bytes_done as f64 / elapsed) as u64
+            } else {
+                0
+            };
+            let waiting = prog.current_path.starts_with("WAITING_NET:");
+            let paused = ctrl_prog.is_paused();
+            if let Ok(mut p) = prog_sink.lock() {
+                p.running = true;
+                p.paused = paused;
+                p.waiting_network = waiting;
+                p.done_items = prog.done_items;
+                p.total_items = prog.total_items;
+                p.bytes_done = prog.bytes_done;
+                p.total_bytes = prog.total_bytes;
+                p.speed_bps = speed_bps;
+                p.current_path = prog.current_path;
+            }
+        },
+    ));
+
+    if let Ok(mut p) = state.sync_progress.lock() {
+        p.running = false;
+        p.paused = false;
+        p.waiting_network = false;
+    }
+    if let Ok(mut guard) = state.sync_control.lock() {
+        *guard = None;
+    }
+    res
+}
+
+fn format_sync_report_json(
+    res: std::result::Result<lier_sync_core::FolderSyncReport, lier_sync_core::LierError>,
+) -> String {
+    match res {
+        Ok(rep) => serde_json::json!({
+            "ok": true,
+            "copied_left_to_right": rep.copied_left_to_right,
+            "copied_right_to_left": rep.copied_right_to_left,
+            "deleted_left": rep.deleted_left,
+            "deleted_right": rep.deleted_right,
+            "moved_right": rep.moved_right,
+            "conflicts_kept_both": rep.conflicts_kept_both,
+            "skipped": rep.skipped
+        })
+        .to_string(),
+        Err(e) => serde_json::json!({ "ok": false, "error": e.to_string() }).to_string(),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_larevole_liersync_nativebridge_LierSyncNative_executeFolderSyncOnceJson(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    mode: JString<'_>,
+    left_dir: JString<'_>,
+    right_target: JString<'_>,
+    ftp_config_json: JString<'_>,
+    items_json: JString<'_>,
+) -> jstring {
+    let Some(state) = NODE.get() else {
+        return ret_jstr(
+            &mut env,
+            "{\"ok\":false,\"error\":\"Node not initialized\"}",
+        );
+    };
+    let mode_str = jstr(&mut env, &mode);
+    let left_path = PathBuf::from(jstr(&mut env, &left_dir).trim());
+    let right_raw = jstr(&mut env, &right_target);
+    let ftp_raw = jstr(&mut env, &ftp_config_json);
+    let items_raw = jstr(&mut env, &items_json);
+
+    let items: Vec<ComparisonItem> = match serde_json::from_str(&items_raw) {
+        Ok(v) => v,
+        Err(e) => {
+            return ret_jstr(
+                &mut env,
+                &serde_json::json!({ "ok": false, "error": format!("Items JSON: {e}") })
+                    .to_string(),
+            );
+        }
+    };
+
+    let (target, store_right, store_ftp) = match mode_str.trim() {
+        "local" => (
+            SyncResumeTarget::Local {
+                right_dir: PathBuf::from(right_raw.trim()),
+            },
+            right_raw.trim().to_string(),
+            String::new(),
+        ),
+        "ftp" => {
+            let cfg: FtpTargetConfig = match serde_json::from_str(&ftp_raw) {
+                Ok(c) => c,
+                Err(e) => {
+                    return ret_jstr(
+                        &mut env,
+                        &serde_json::json!({ "ok": false, "error": format!("FTP config: {e}") })
+                            .to_string(),
+                    );
+                }
+            };
+            let rt_dir = cfg.remote_dir.clone();
+            (SyncResumeTarget::Ftp { cfg }, rt_dir, ftp_raw)
+        }
+        _ => {
+            #[derive(Deserialize)]
+            struct PeerReq {
+                addr: String,
+                remote_dir: String,
+            }
+            let req: PeerReq = match serde_json::from_str(&right_raw) {
+                Ok(r) => r,
+                Err(e) => {
+                    return ret_jstr(
+                        &mut env,
+                        &serde_json::json!({ "ok": false, "error": format!("Peer config: {e}") })
+                            .to_string(),
+                    );
+                }
+            };
+            let Ok(addr) = req.addr.trim().parse::<SocketAddr>() else {
+                return ret_jstr(
+                    &mut env,
+                    "{\"ok\":false,\"error\":\"Invalid peer address\"}",
+                );
+            };
+            (
+                SyncResumeTarget::Remote {
+                    addr,
+                    identity: state.identity.clone(),
+                    remote_dir: req.remote_dir.trim().to_string(),
+                },
+                right_raw,
+                String::new(),
+            )
+        }
+    };
+
+    let res = run_android_resumable_sync(
+        state,
+        target,
+        left_path,
+        store_right,
+        store_ftp,
+        items,
+        std::collections::BTreeSet::new(),
+    );
+    ret_jstr(&mut env, &format_sync_report_json(res))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_larevole_liersync_nativebridge_LierSyncNative_getFolderSyncProgressJson(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+) -> jstring {
+    let Some(state) = NODE.get() else {
+        return ret_jstr(&mut env, "{\"running\":false}");
+    };
+    let mut dto = state
+        .sync_progress
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    if let Ok(guard) = state.sync_control.lock()
+        && let Some(ctrl) = guard.as_ref()
+    {
+        dto.paused = ctrl.is_paused();
+    }
+    ret_jstr(&mut env, &serde_json::to_string(&dto).unwrap_or_default())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_larevole_liersync_nativebridge_LierSyncNative_pauseFolderSync(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+) {
+    if let Some(state) = NODE.get() {
+        if let Ok(guard) = state.sync_control.lock()
+            && let Some(ctrl) = guard.as_ref()
+        {
+            ctrl.pause();
+        }
+        if let Ok(mut p) = state.sync_progress.lock() {
+            p.paused = true;
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_larevole_liersync_nativebridge_LierSyncNative_resumeFolderSync(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+) {
+    if let Some(state) = NODE.get() {
+        if let Ok(guard) = state.sync_control.lock()
+            && let Some(ctrl) = guard.as_ref()
+        {
+            ctrl.resume();
+        }
+        if let Ok(mut p) = state.sync_progress.lock() {
+            p.paused = false;
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_larevole_liersync_nativebridge_LierSyncNative_cancelFolderSync(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+) {
+    if let Some(state) = NODE.get()
+        && let Ok(guard) = state.sync_control.lock()
+        && let Some(ctrl) = guard.as_ref()
+    {
+        ctrl.cancel();
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_larevole_liersync_nativebridge_LierSyncNative_getSavedSyncCheckpointJson(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+) -> jstring {
+    let Some(state) = NODE.get() else {
+        return ret_jstr(&mut env, "{\"has_saved\":false}");
+    };
+    let cp_path = SyncCheckpoint::default_path(&state.app_files_dir);
+    if let Some(cp) = SyncCheckpoint::load(&cp_path) {
+        let rem = cp.remaining_count();
+        if rem > 0 {
+            return ret_jstr(
+                &mut env,
+                &serde_json::json!({
+                    "has_saved": true,
+                    "remaining": rem,
+                    "mode": cp.mode,
+                    "left_dir": cp.left_dir,
+                })
+                .to_string(),
+            );
+        }
+    }
+    ret_jstr(&mut env, "{\"has_saved\":false}")
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_larevole_liersync_nativebridge_LierSyncNative_resumeSavedFolderSyncJson(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+) -> jstring {
+    let Some(state) = NODE.get() else {
+        return ret_jstr(
+            &mut env,
+            "{\"ok\":false,\"error\":\"Node not initialized\"}",
+        );
+    };
+    let cp_path = SyncCheckpoint::default_path(&state.app_files_dir);
+    let Some(cp) = SyncCheckpoint::load(&cp_path) else {
+        return ret_jstr(&mut env, "{\"ok\":false,\"error\":\"No saved sync session\"}");
+    };
+    let target = match cp.mode.as_str() {
+        "local" => SyncResumeTarget::Local {
+            right_dir: PathBuf::from(&cp.right_target),
+        },
+        "ftp" => match serde_json::from_str::<FtpTargetConfig>(&cp.ftp_config_json) {
+            Ok(cfg) => SyncResumeTarget::Ftp { cfg },
+            Err(e) => {
+                return ret_jstr(
+                    &mut env,
+                    &serde_json::json!({ "ok": false, "error": format!("FTP config: {e}") })
+                        .to_string(),
+                );
+            }
+        },
+        _ => {
+            #[derive(Deserialize)]
+            struct PeerReq {
+                addr: String,
+                remote_dir: String,
+            }
+            let Ok(req) = serde_json::from_str::<PeerReq>(&cp.right_target) else {
+                return ret_jstr(&mut env, "{\"ok\":false,\"error\":\"Invalid saved peer config\"}");
+            };
+            let Ok(addr) = req.addr.trim().parse::<SocketAddr>() else {
+                return ret_jstr(&mut env, "{\"ok\":false,\"error\":\"Invalid peer address\"}");
+            };
+            SyncResumeTarget::Remote {
+                addr,
+                identity: state.identity.clone(),
+                remote_dir: req.remote_dir.trim().to_string(),
+            }
+        }
+    };
+
+    let res = run_android_resumable_sync(
+        state,
+        target,
+        PathBuf::from(&cp.left_dir),
+        cp.right_target,
+        cp.ftp_config_json,
+        cp.items,
+        cp.completed_rel_paths,
+    );
+    ret_jstr(&mut env, &format_sync_report_json(res))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_larevole_liersync_nativebridge_LierSyncNative_discardSavedSyncCheckpoint(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+) {
+    if let Some(state) = NODE.get() {
+        SyncCheckpoint::clear(&SyncCheckpoint::default_path(&state.app_files_dir));
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_larevole_liersync_nativebridge_LierSyncNative_isPathSuppressed(
+    mut env: JNIEnv,
+    _class: JClass,
+    path: JString,
+) -> jboolean {
+    let p = jstr(&mut env, &path);
+    if p.is_empty() {
+        return 0;
+    }
+    if global_echo_guard().is_suppressed(std::path::Path::new(&p)) {
+        1
+    } else {
+        0
     }
 }

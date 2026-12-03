@@ -1,15 +1,17 @@
 // LierSync — Copyright (C) 2026 LaRevole (LaRCorp) — GPL-3.0-only
 
-use crate::assets::{ICON_CLOSE, ICON_FILE, ICON_SEND, icon};
+use crate::assets::{ICON_CLOSE, ICON_FILE, ICON_SEND, ICON_SYNC, ICON_TRASH, icon};
 use crate::format::format_bytes;
 use crate::i18n::tr;
-use crate::state::{LierSyncApp, Message, ToastKind};
+use crate::state::{FolderSyncConflictChoice, LierSyncApp, Message, ToastKind};
 use crate::theme::{
-    LierPalette, crimson_btn_style, drop_overlay_backdrop_style, modal_backdrop_style,
-    surface_card_style, teal_btn_style, toast_card_style,
+    LierPalette, crimson_btn_style, drop_overlay_backdrop_style, elevated_card_style,
+    modal_backdrop_style, secondary_btn_style, surface_card_style, teal_btn_style,
+    toast_card_style,
 };
-use iced::widget::{Space, button, column, container, row, text};
+use iced::widget::{Space, button, column, container, row, scrollable, text};
 use iced::{Alignment, Element, Fill};
+use lier_sync_core::{DiffStatus, SyncAction};
 
 pub fn drag_overlay<'a>(app: &'a LierSyncApp, p: LierPalette) -> Element<'a, Message> {
     let l = app.language;
@@ -157,4 +159,230 @@ pub fn toast_stack<'a>(app: &'a LierSyncApp, p: LierPalette) -> Element<'a, Mess
     .width(Fill)
     .height(Fill)
     .into()
+}
+
+pub fn folder_sync_conflict_modal<'a>(
+    app: &'a LierSyncApp,
+    p: LierPalette,
+) -> Option<Element<'a, Message>> {
+    if !app.folder_sync_conflicts_modal {
+        return None;
+    }
+    let result = app.folder_sync_result.as_ref()?;
+    let l = app.language;
+
+    let conflicts: Vec<_> = result
+        .items
+        .iter()
+        .filter(|i| i.status == DiffStatus::Conflict)
+        .collect();
+
+    let mut list_col = column![].spacing(6);
+    if conflicts.is_empty() {
+        list_col = list_col.push(
+            text(tr(l, "Конфликты отсутствуют.", "No conflicts remaining."))
+                .size(12)
+                .color(p.text_muted),
+        );
+    } else {
+        for item in conflicts {
+            let rel_l = item.rel_path.clone();
+            let rel_r = item.rel_path.clone();
+            let rel_b = item.rel_path.clone();
+            let rel_s = item.rel_path.clone();
+
+            let active_label = match item.action {
+                SyncAction::CopyLeftToRight => tr(l, "Левый", "Keep Left"),
+                SyncAction::CopyRightToLeft => tr(l, "Правый", "Keep Right"),
+                SyncAction::KeepBoth => tr(l, "Оба (.sync-conflict)", "Keep Both"),
+                _ => tr(l, "Пропуск", "Skip"),
+            };
+
+            list_col = list_col.push(
+                container(
+                    row![
+                        column![
+                            text(&item.rel_path).size(12),
+                            text(format!(
+                                "{}: {}",
+                                tr(l, "Выбрано", "Selected"),
+                                active_label
+                            ))
+                            .size(11)
+                            .color(p.accent_teal),
+                        ]
+                        .spacing(2)
+                        .width(Fill),
+                        button(text(tr(l, "Левый", "Left")).size(11))
+                            .on_press(Message::FolderSyncResolveConflict(
+                                rel_l,
+                                FolderSyncConflictChoice::KeepLeft,
+                            ))
+                            .style(if item.action == SyncAction::CopyLeftToRight {
+                                teal_btn_style
+                            } else {
+                                secondary_btn_style
+                            }),
+                        button(text(tr(l, "Правый", "Right")).size(11))
+                            .on_press(Message::FolderSyncResolveConflict(
+                                rel_r,
+                                FolderSyncConflictChoice::KeepRight,
+                            ))
+                            .style(if item.action == SyncAction::CopyRightToLeft {
+                                teal_btn_style
+                            } else {
+                                secondary_btn_style
+                            }),
+                        button(text(tr(l, "Оба", "Both")).size(11))
+                            .on_press(Message::FolderSyncResolveConflict(
+                                rel_b,
+                                FolderSyncConflictChoice::KeepBoth,
+                            ))
+                            .style(if item.action == SyncAction::KeepBoth {
+                                teal_btn_style
+                            } else {
+                                secondary_btn_style
+                            }),
+                        button(text(tr(l, "Пропуск", "Skip")).size(11))
+                            .on_press(Message::FolderSyncResolveConflict(
+                                rel_s,
+                                FolderSyncConflictChoice::Skip,
+                            ))
+                            .style(if item.action == SyncAction::Skip {
+                                crimson_btn_style
+                            } else {
+                                secondary_btn_style
+                            }),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                )
+                .padding([8, 10])
+                .width(Fill)
+                .style(elevated_card_style),
+            );
+        }
+    }
+
+    let dialog = container(
+        column![
+            row![
+                icon(ICON_SYNC, 18.0),
+                text(tr(l, "Разрешение конфликтов", "Resolve Sync Conflicts")).size(17),
+                Space::new().width(Fill),
+                button(icon(ICON_CLOSE, 14.0))
+                    .on_press(Message::FolderSyncCloseConflictsModal)
+                    .style(secondary_btn_style),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            row![
+                text(tr(l, "Применить ко всем:", "Apply to all:"))
+                    .size(12)
+                    .color(p.text_muted),
+                button(text(tr(l, "Все левые", "All Left")).size(11))
+                    .on_press(Message::FolderSyncResolveAllConflicts(
+                        FolderSyncConflictChoice::KeepLeft,
+                    ))
+                    .style(secondary_btn_style),
+                button(text(tr(l, "Все правые", "All Right")).size(11))
+                    .on_press(Message::FolderSyncResolveAllConflicts(
+                        FolderSyncConflictChoice::KeepRight,
+                    ))
+                    .style(secondary_btn_style),
+                button(text(tr(l, "Сохранять оба", "Keep Both")).size(11))
+                    .on_press(Message::FolderSyncResolveAllConflicts(
+                        FolderSyncConflictChoice::KeepBoth,
+                    ))
+                    .style(secondary_btn_style),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+            scrollable(list_col).height(260).width(Fill),
+            row![
+                Space::new().width(Fill),
+                button(text(tr(l, "Готово", "Done")).size(13))
+                    .on_press(Message::FolderSyncCloseConflictsModal)
+                    .style(teal_btn_style),
+            ],
+        ]
+        .spacing(12),
+    )
+    .padding(18)
+    .width(640)
+    .style(surface_card_style);
+
+    Some(
+        container(dialog)
+            .width(Fill)
+            .height(Fill)
+            .center_x(Fill)
+            .center_y(Fill)
+            .style(modal_backdrop_style)
+            .into(),
+    )
+}
+
+pub fn folder_sync_delete_confirm_modal<'a>(
+    app: &'a LierSyncApp,
+    p: LierPalette,
+) -> Option<Element<'a, Message>> {
+    if !app.folder_sync_confirm_delete_modal {
+        return None;
+    }
+    let result = app.folder_sync_result.as_ref()?;
+    let counts = result.counts();
+    let l = app.language;
+
+    let dialog =
+        container(
+            column![
+            row![
+                icon(ICON_TRASH, 20.0),
+                text(tr(l, "Подтвердите удаление файлов", "Confirm File Deletions")).size(17),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            text(format!(
+                "{} {} {}",
+                tr(l, "Эта операция безвозвратно удалит", "This sync will permanently delete"),
+                counts.pending_deletes,
+                tr(l, "файл(ов).", "file(s).")
+            ))
+            .size(13)
+            .color(p.warning),
+            text(tr(
+                l,
+                "Проверьте действия перед запуском или отмените, чтобы изменить их вручную.",
+                "Review actions before continuing, or cancel to adjust per-file actions manually."
+            ))
+            .size(12)
+            .color(p.text_muted),
+            row![
+                Space::new().width(Fill),
+                button(text(tr(l, "Отмена", "Cancel")).size(13))
+                    .on_press(Message::FolderSyncConfirmDeleteModal(false))
+                    .style(secondary_btn_style),
+                button(text(tr(l, "Удалить и синхронизировать", "Delete & Sync")).size(13))
+                    .on_press(Message::FolderSyncConfirmDeleteModal(true))
+                    .style(crimson_btn_style),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        ]
+            .spacing(12),
+        )
+        .padding(20)
+        .width(460)
+        .style(surface_card_style);
+
+    Some(
+        container(dialog)
+            .width(Fill)
+            .height(Fill)
+            .center_x(Fill)
+            .center_y(Fill)
+            .style(modal_backdrop_style)
+            .into(),
+    )
 }

@@ -7,6 +7,14 @@ use crate::clipboard::{
 use crate::config::{SyncDirection, TrustedPeer};
 use crate::discovery::{DiscoveryService, PeerInfo};
 use crate::error::{LierError, Result};
+use crate::folder_sync::{
+    ComparisonItem, ComparisonResult, FolderFileInfo, FolderSyncProgress, FolderSyncReport,
+    SyncAction, SyncPreset, compare_folders, resolve_effective_action, scan_folder,
+};
+use crate::fs_guard::{
+    get_file_mtime, global_echo_guard, part_meta_path, promote_part_file, set_file_mtime,
+    temp_part_path, tune_tcp_stream,
+};
 use crate::identity::DeviceIdentity;
 use crate::merkle::{
     CHUNK_SIZE, ConflictResolutionPolicy, SyncPreview, build_merkle_tree, create_conflict_copy,
@@ -17,7 +25,7 @@ use crate::security::{
     SecurityManager, SecurityPolicy, SessionCipher, StreamRole, derive_shared_secret,
     generate_ephemeral_keypair,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::Read;
 use std::net::SocketAddr;
@@ -26,10 +34,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Notify, RwLock, mpsc, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, Notify, RwLock, mpsc, oneshot};
+use tokio::task::JoinSet;
 use uuid::Uuid;
 
 pub const DEFAULT_P2P_PORT: u16 = 47789;
+const P2P_STREAM_CHUNK: usize = 256 * 1024;
+const P2P_PIPELINE_WINDOW: usize = 8;
 
 #[derive(Clone, Default)]
 pub struct TransferControl {
@@ -127,6 +138,14 @@ pub enum CoreEvent {
     SyncActivity {
         folder_id: String,
         message: String,
+    },
+    TransferActivity {
+        peer: String,
+        direction: String,
+        rel_path: String,
+        bytes: u64,
+        total_bytes: u64,
+        completed: bool,
     },
     PeerPaired(TrustedPeer),
     Error(String),
@@ -272,6 +291,19 @@ pub async fn start_p2p_server_with_options(
     Ok(local_addr)
 }
 
+struct ActiveIncomingTransfer {
+    dest_path: PathBuf,
+    part_path: PathBuf,
+    rel_path: Option<String>,
+    expected_sha: String,
+    expected_size: u64,
+    received_bytes: u64,
+    file_mtime: i64,
+    is_resumable: bool,
+    last_emit: std::time::Instant,
+    file: std::fs::File,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_connection(
     mut stream: TcpStream,
@@ -286,13 +318,11 @@ async fn handle_connection(
     options: ServerOptions,
     events: mpsc::Sender<CoreEvent>,
 ) -> Result<()> {
+    tune_tcp_stream(&stream);
     let mut peer_name = "Unknown".to_string();
     let mut peer_trusted = !security.whitelist_only();
     let mut cipher = SessionCipher::Plain;
-    let mut active_transfers: HashMap<
-        String,
-        (PathBuf, Option<String>, String, u64, std::fs::File),
-    > = HashMap::new();
+    let mut active_transfers: HashMap<String, ActiveIncomingTransfer> = HashMap::new();
 
     while let Some(frame) = read_frame_with(&mut stream, &mut cipher).await? {
         match frame {
@@ -407,6 +437,7 @@ async fn handle_connection(
                 rel_path,
                 file_size,
                 sha256,
+                file_mtime,
             } => {
                 if security.whitelist_only() && !peer_trusted {
                     write_frame_with(
@@ -414,6 +445,7 @@ async fn handle_connection(
                         &Frame::QuickSendAccept {
                             transfer_id,
                             accepted: false,
+                            resume_offset: 0,
                         },
                         &mut cipher,
                     )
@@ -444,6 +476,7 @@ async fn handle_connection(
                             &Frame::QuickSendAccept {
                                 transfer_id,
                                 accepted: false,
+                                resume_offset: 0,
                             },
                             &mut cipher,
                         )
@@ -475,16 +508,31 @@ async fn handle_connection(
                         .to_string();
                     unique_dest_path(&receive_dir, &safe_name)
                 };
-                let file = File::create(&dest_path)?;
+                let part_path = temp_part_path(&dest_path);
+                global_echo_guard().record_write(&part_path);
+                global_echo_guard().record_write(&dest_path);
+                let file = File::create(&part_path)?;
                 active_transfers.insert(
                     transfer_id.clone(),
-                    (dest_path, rel_for_event, sha256, file_size, file),
+                    ActiveIncomingTransfer {
+                        dest_path,
+                        part_path,
+                        rel_path: rel_for_event,
+                        expected_sha: sha256,
+                        expected_size: file_size,
+                        received_bytes: 0,
+                        file_mtime,
+                        is_resumable: false,
+                        last_emit: std::time::Instant::now(),
+                        file,
+                    },
                 );
                 write_frame_with(
                     &mut stream,
                     &Frame::QuickSendAccept {
                         transfer_id,
                         accepted: true,
+                        resume_offset: 0,
                     },
                     &mut cipher,
                 )
@@ -495,24 +543,42 @@ async fn handle_connection(
                 offset: _,
                 data,
             } => {
-                if let Some((_, _, _, _, file)) = active_transfers.get_mut(&transfer_id) {
+                if let Some(tr) = active_transfers.get_mut(&transfer_id) {
                     use std::io::Write;
-                    file.write_all(&data)?;
+                    global_echo_guard().record_write(&tr.part_path);
+                    tr.file.write_all(&data)?;
+                    tr.received_bytes = tr.received_bytes.saturating_add(data.len() as u64);
+                    if tr.is_resumable
+                        && tr.last_emit.elapsed() >= std::time::Duration::from_millis(220)
+                    {
+                        tr.last_emit = std::time::Instant::now();
+                        let _ = events
+                            .send(CoreEvent::TransferActivity {
+                                peer: peer_name.clone(),
+                                direction: "in".into(),
+                                rel_path: tr.rel_path.clone().unwrap_or_default(),
+                                bytes: tr.received_bytes.min(tr.expected_size),
+                                total_bytes: tr.expected_size,
+                                completed: false,
+                            })
+                            .await;
+                    }
                 }
             }
             Frame::QuickSendDone { transfer_id } => {
-                if let Some((dest_path, rel_path, expected_sha, expected_size, mut file)) =
-                    active_transfers.remove(&transfer_id)
-                {
+                if let Some(mut tr) = active_transfers.remove(&transfer_id) {
                     use std::io::Write;
-                    file.flush()?;
-                    drop(file);
-                    let actual_sha = hash_file(&dest_path)?;
-                    if !expected_sha.is_empty() && actual_sha != expected_sha {
+                    tr.file.flush()?;
+                    drop(tr.file);
+                    let actual_sha = hash_file(&tr.part_path)?;
+                    if !tr.expected_sha.is_empty() && actual_sha != tr.expected_sha {
+                        let _ = fs::remove_file(&tr.part_path);
                         return Err(LierError::IntegrityMismatch(
-                            dest_path.display().to_string(),
+                            tr.dest_path.display().to_string(),
                         ));
                     }
+                    promote_part_file(&tr.part_path, &tr.dest_path, tr.file_mtime)?;
+                    let _ = fs::remove_file(part_meta_path(&tr.part_path));
                     write_frame_with(
                         &mut stream,
                         &Frame::Ack {
@@ -521,19 +587,33 @@ async fn handle_connection(
                         &mut cipher,
                     )
                     .await?;
-                    let _ = events
-                        .send(CoreEvent::IncomingFile {
-                            from_peer: peer_name.clone(),
-                            file_name: dest_path
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or("file")
-                                .to_string(),
-                            rel_path,
-                            saved_path: dest_path,
-                            bytes: expected_size,
-                        })
-                        .await;
+                    if tr.is_resumable {
+                        let _ = events
+                            .send(CoreEvent::TransferActivity {
+                                peer: peer_name.clone(),
+                                direction: "in".into(),
+                                rel_path: tr.rel_path.clone().unwrap_or_default(),
+                                bytes: tr.expected_size,
+                                total_bytes: tr.expected_size,
+                                completed: true,
+                            })
+                            .await;
+                    } else {
+                        let _ = events
+                            .send(CoreEvent::IncomingFile {
+                                from_peer: peer_name.clone(),
+                                file_name: tr
+                                    .dest_path
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("file")
+                                    .to_string(),
+                                rel_path: tr.rel_path,
+                                saved_path: tr.dest_path,
+                                bytes: tr.expected_size,
+                            })
+                            .await;
+                    }
                 }
             }
             Frame::SyncTreeRequest { folder_id } => {
@@ -591,6 +671,7 @@ async fn handle_connection(
                         Vec::new()
                     };
                     let file_size = fs::metadata(&full_path).map(|m| m.len()).unwrap_or(0);
+                    let file_mtime = get_file_mtime(&full_path);
                     let total_chunks = ((file_size as usize) + CHUNK_SIZE - 1) / CHUNK_SIZE.max(1);
                     write_frame_with(
                         &mut stream,
@@ -599,7 +680,7 @@ async fn handle_connection(
                             rel_path,
                             chunk_index,
                             total_chunks: total_chunks.max(1),
-                            file_mtime: 0,
+                            file_mtime,
                             data,
                         },
                         &mut cipher,
@@ -611,8 +692,9 @@ async fn handle_connection(
                 folder_id,
                 rel_path,
                 chunk_index,
+                total_chunks,
+                file_mtime,
                 data,
-                ..
             } => {
                 if security.whitelist_only() && !peer_trusted {
                     write_frame_with(
@@ -628,6 +710,10 @@ async fn handle_connection(
                 if let Some(dir) = folders.get(&folder_id).await {
                     let dest = safe_join(&dir, &rel_path)?;
                     write_chunk(&dest, chunk_index, &data)?;
+                    if chunk_index + 1 >= total_chunks && file_mtime > 0 {
+                        let _ = set_file_mtime(&dest, file_mtime);
+                        global_echo_guard().record_write(&dest);
+                    }
                     write_frame_with(
                         &mut stream,
                         &Frame::Ack {
@@ -809,13 +895,342 @@ async fn handle_connection(
                     .await?;
                 }
             }
+            Frame::FolderSyncRequest {
+                folder_path,
+                compute_hash,
+            } => {
+                if security.whitelist_only() && !peer_trusted {
+                    write_frame_with(
+                        &mut stream,
+                        &Frame::Error {
+                            message: "Device not paired / untrusted".into(),
+                        },
+                        &mut cipher,
+                    )
+                    .await?;
+                    continue;
+                }
+                let root = resolve_folder_sync_root(&folder_path, &receive_dir, &folders).await;
+                let (root_hash, map) = scan_folder(&root, compute_hash)?;
+                let files: Vec<FolderFileInfo> = map.into_values().collect();
+                let _ = events
+                    .send(CoreEvent::SyncActivity {
+                        folder_id: folder_path.clone(),
+                        message: format!("{peer_name}: scan ({} files)", files.len()),
+                    })
+                    .await;
+                write_frame_with(
+                    &mut stream,
+                    &Frame::FolderSyncResult { root_hash, files },
+                    &mut cipher,
+                )
+                .await?;
+            }
+            Frame::FolderSyncPullFile {
+                folder_path,
+                rel_path,
+                resume_offset,
+            } => {
+                if security.whitelist_only() && !peer_trusted {
+                    write_frame_with(
+                        &mut stream,
+                        &Frame::Error {
+                            message: "Device not paired / untrusted".into(),
+                        },
+                        &mut cipher,
+                    )
+                    .await?;
+                    continue;
+                }
+                let root = resolve_folder_sync_root(&folder_path, &receive_dir, &folders).await;
+                let full_path = safe_join(&root, &rel_path)?;
+                if !full_path.is_file() {
+                    write_frame_with(
+                        &mut stream,
+                        &Frame::Error {
+                            message: format!("Remote file not found: {rel_path}"),
+                        },
+                        &mut cipher,
+                    )
+                    .await?;
+                    continue;
+                }
+                let file_size = fs::metadata(&full_path).map(|m| m.len()).unwrap_or(0);
+                let file_mtime = get_file_mtime(&full_path);
+                let sha256 = hash_file(&full_path)?;
+                let transfer_id = Uuid::new_v4().to_string();
+                let file_name = full_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("file")
+                    .to_string();
+                write_frame_with(
+                    &mut stream,
+                    &Frame::QuickSendOffer {
+                        transfer_id: transfer_id.clone(),
+                        file_name,
+                        rel_path: Some(rel_path.clone()),
+                        file_size,
+                        sha256,
+                        file_mtime,
+                    },
+                    &mut cipher,
+                )
+                .await?;
+
+                let mut file = File::open(&full_path)?;
+                let start_offset = resume_offset.min(file_size);
+                if start_offset > 0 {
+                    use std::io::Seek;
+                    file.seek(std::io::SeekFrom::Start(start_offset))?;
+                }
+                let _ = events
+                    .send(CoreEvent::TransferActivity {
+                        peer: peer_name.clone(),
+                        direction: "out".into(),
+                        rel_path: rel_path.clone(),
+                        bytes: start_offset,
+                        total_bytes: file_size,
+                        completed: false,
+                    })
+                    .await;
+                let mut buf = vec![0u8; P2P_STREAM_CHUNK];
+                let mut offset = start_offset;
+                let mut last_emit = std::time::Instant::now();
+                loop {
+                    let n = file.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    write_frame_with(
+                        &mut stream,
+                        &Frame::FileChunk {
+                            transfer_id: transfer_id.clone(),
+                            offset,
+                            data: buf[..n].to_vec(),
+                        },
+                        &mut cipher,
+                    )
+                    .await?;
+                    offset += n as u64;
+                    if last_emit.elapsed() >= std::time::Duration::from_millis(220) {
+                        last_emit = std::time::Instant::now();
+                        let _ = events
+                            .send(CoreEvent::TransferActivity {
+                                peer: peer_name.clone(),
+                                direction: "out".into(),
+                                rel_path: rel_path.clone(),
+                                bytes: offset,
+                                total_bytes: file_size,
+                                completed: false,
+                            })
+                            .await;
+                    }
+                }
+                write_frame_with(
+                    &mut stream,
+                    &Frame::QuickSendDone { transfer_id },
+                    &mut cipher,
+                )
+                .await?;
+                let _ = events
+                    .send(CoreEvent::TransferActivity {
+                        peer: peer_name.clone(),
+                        direction: "out".into(),
+                        rel_path,
+                        bytes: file_size,
+                        total_bytes: file_size,
+                        completed: true,
+                    })
+                    .await;
+            }
+            Frame::FolderSyncPushFile {
+                folder_path,
+                rel_path,
+                file_size,
+                sha256,
+                file_mtime,
+                resume_offset: _,
+            } => {
+                if security.whitelist_only() && !peer_trusted {
+                    write_frame_with(
+                        &mut stream,
+                        &Frame::QuickSendAccept {
+                            transfer_id: String::new(),
+                            accepted: false,
+                            resume_offset: 0,
+                        },
+                        &mut cipher,
+                    )
+                    .await?;
+                    continue;
+                }
+                let root = resolve_folder_sync_root(&folder_path, &receive_dir, &folders).await;
+                let dest_path = safe_join(&root, &rel_path)?;
+                if let Some(parent) = dest_path.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                let part_path = temp_part_path(&dest_path);
+                let meta_path = part_meta_path(&part_path);
+                global_echo_guard().record_write(&part_path);
+                global_echo_guard().record_write(&dest_path);
+                let expected_sig = format!("{file_size}:{sha256}");
+                let existing_len = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
+                let meta_matches = fs::read_to_string(&meta_path)
+                    .map(|s| s.trim() == expected_sig)
+                    .unwrap_or(false);
+                let (file, server_resume) =
+                    if meta_matches && existing_len > 0 && existing_len <= file_size {
+                        use std::io::Seek;
+                        let mut f = fs::OpenOptions::new()
+                            .create(true)
+                            .read(true)
+                            .write(true)
+                            .open(&part_path)?;
+                        f.seek(std::io::SeekFrom::Start(existing_len))?;
+                        (f, existing_len)
+                    } else {
+                        let _ = fs::write(&meta_path, &expected_sig);
+                        (File::create(&part_path)?, 0u64)
+                    };
+                let transfer_id = Uuid::new_v4().to_string();
+                let rel_for_ev = rel_path.clone();
+                active_transfers.insert(
+                    transfer_id.clone(),
+                    ActiveIncomingTransfer {
+                        dest_path,
+                        part_path,
+                        rel_path: Some(rel_path),
+                        expected_sha: sha256,
+                        expected_size: file_size,
+                        received_bytes: server_resume,
+                        file_mtime,
+                        is_resumable: true,
+                        last_emit: std::time::Instant::now(),
+                        file,
+                    },
+                );
+                let _ = events
+                    .send(CoreEvent::TransferActivity {
+                        peer: peer_name.clone(),
+                        direction: "in".into(),
+                        rel_path: rel_for_ev,
+                        bytes: server_resume,
+                        total_bytes: file_size,
+                        completed: false,
+                    })
+                    .await;
+                write_frame_with(
+                    &mut stream,
+                    &Frame::QuickSendAccept {
+                        transfer_id,
+                        accepted: true,
+                        resume_offset: server_resume,
+                    },
+                    &mut cipher,
+                )
+                .await?;
+            }
+            Frame::FolderSyncDeleteFile {
+                folder_path,
+                rel_path,
+            } => {
+                if security.whitelist_only() && !peer_trusted {
+                    write_frame_with(
+                        &mut stream,
+                        &Frame::Error {
+                            message: "Device not paired / untrusted".into(),
+                        },
+                        &mut cipher,
+                    )
+                    .await?;
+                    continue;
+                }
+                let root = resolve_folder_sync_root(&folder_path, &receive_dir, &folders).await;
+                let full_path = safe_join(&root, &rel_path)?;
+                global_echo_guard().record_write(&full_path);
+                if full_path.exists() {
+                    fs::remove_file(&full_path)?;
+                }
+                write_frame_with(
+                    &mut stream,
+                    &Frame::Ack {
+                        message: format!("Deleted {rel_path}"),
+                    },
+                    &mut cipher,
+                )
+                .await?;
+                let _ = events
+                    .send(CoreEvent::TransferActivity {
+                        peer: peer_name.clone(),
+                        direction: "del".into(),
+                        rel_path,
+                        bytes: 0,
+                        total_bytes: 0,
+                        completed: true,
+                    })
+                    .await;
+            }
+            Frame::FolderSyncMoveFile {
+                folder_path,
+                from_rel,
+                to_rel,
+            } => {
+                if security.whitelist_only() && !peer_trusted {
+                    write_frame_with(
+                        &mut stream,
+                        &Frame::Error {
+                            message: "Device not paired / untrusted".into(),
+                        },
+                        &mut cipher,
+                    )
+                    .await?;
+                    continue;
+                }
+                let root = resolve_folder_sync_root(&folder_path, &receive_dir, &folders).await;
+                let src_path = safe_join(&root, &from_rel)?;
+                let dst_path = safe_join(&root, &to_rel)?;
+                if let Some(parent) = dst_path.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                global_echo_guard().record_write(&src_path);
+                global_echo_guard().record_write(&dst_path);
+                if src_path.exists() {
+                    if dst_path.exists() {
+                        let _ = fs::remove_file(&dst_path);
+                    }
+                    fs::rename(&src_path, &dst_path)?;
+                }
+                write_frame_with(
+                    &mut stream,
+                    &Frame::Ack {
+                        message: format!("Moved {from_rel} -> {to_rel}"),
+                    },
+                    &mut cipher,
+                )
+                .await?;
+                let _ = events
+                    .send(CoreEvent::TransferActivity {
+                        peer: peer_name.clone(),
+                        direction: "move".into(),
+                        rel_path: to_rel,
+                        bytes: 0,
+                        total_bytes: 0,
+                        completed: true,
+                    })
+                    .await;
+            }
             _ => {}
         }
     }
 
-    for (_, (partial_path, _, _, _, file)) in active_transfers.drain() {
-        drop(file);
-        let _ = fs::remove_file(partial_path);
+    for (_, mut tr) in active_transfers.drain() {
+        use std::io::Write;
+        let _ = tr.file.flush();
+        drop(tr.file);
+        if !tr.is_resumable {
+            let _ = fs::remove_file(&tr.part_path);
+        }
     }
 
     let _ = stream.shutdown().await;
@@ -838,6 +1253,7 @@ async fn connect_secure(
     } else {
         TcpStream::connect(addr).await?
     };
+    tune_tcp_stream(&stream);
 
     let mut cipher = SessionCipher::Plain;
     let (c_sec, c_pub) = generate_ephemeral_keypair();
@@ -1051,6 +1467,7 @@ where
                 rel_path: Some(item.rel_path.clone()),
                 file_size: item.size,
                 sha256,
+                file_mtime: get_file_mtime(&item.abs_path),
             },
             &mut cipher,
         )
@@ -1152,6 +1569,7 @@ where
             rel_path: None,
             file_size,
             sha256,
+            file_mtime: get_file_mtime(file_path),
         },
         &mut cipher,
     )
@@ -1265,24 +1683,35 @@ pub async fn sync_folder_from_peer(
     }
 
     let mut fetched = 0usize;
-    for (rel_path, chunk_index) in &diff.chunks_to_fetch {
-        write_frame_with(
-            &mut stream,
-            &Frame::SyncChunkRequest {
-                folder_id: folder_id.to_string(),
-                rel_path: rel_path.clone(),
-                chunk_index: *chunk_index,
-            },
-            &mut cipher,
-        )
-        .await?;
-
-        if let Some(Frame::SyncChunkData { data, .. }) =
-            read_frame_with(&mut stream, &mut cipher).await?
-        {
-            let dest = safe_join(local_dir, rel_path)?;
-            write_chunk(&dest, *chunk_index, &data)?;
-            fetched += 1;
+    for batch in diff.chunks_to_fetch.chunks(P2P_PIPELINE_WINDOW) {
+        for (rel_path, chunk_index) in batch {
+            write_frame_with(
+                &mut stream,
+                &Frame::SyncChunkRequest {
+                    folder_id: folder_id.to_string(),
+                    rel_path: rel_path.clone(),
+                    chunk_index: *chunk_index,
+                },
+                &mut cipher,
+            )
+            .await?;
+        }
+        for (rel_path, chunk_index) in batch {
+            if let Some(Frame::SyncChunkData {
+                total_chunks,
+                file_mtime,
+                data,
+                ..
+            }) = read_frame_with(&mut stream, &mut cipher).await?
+            {
+                let dest = safe_join(local_dir, rel_path)?;
+                write_chunk(&dest, *chunk_index, &data)?;
+                if *chunk_index + 1 >= total_chunks && file_mtime > 0 {
+                    let _ = set_file_mtime(&dest, file_mtime);
+                    global_echo_guard().record_write(&dest);
+                }
+                fetched += 1;
+            }
         }
     }
 
@@ -1320,31 +1749,41 @@ pub async fn push_folder_to_peer(
     let diff = diff_trees(&local_tree, &remote_tree);
     let mut pushed = 0usize;
 
+    let mut queued: Vec<(&String, usize)> = Vec::new();
     for (rel_path, chunk_index) in &diff.chunks_to_fetch {
         let full_path = safe_join(local_dir, rel_path)?;
-        if !full_path.exists() {
-            continue;
+        if full_path.exists() {
+            queued.push((rel_path, *chunk_index));
         }
-        let data = read_chunk(&full_path, *chunk_index)?;
-        let file_size = fs::metadata(&full_path).map(|m| m.len()).unwrap_or(0);
-        let total_chunks = (((file_size as usize) + CHUNK_SIZE - 1) / CHUNK_SIZE.max(1)).max(1);
-        write_frame_with(
-            &mut stream,
-            &Frame::SyncChunkData {
-                folder_id: folder_id.to_string(),
-                rel_path: rel_path.clone(),
-                chunk_index: *chunk_index,
-                total_chunks,
-                file_mtime: 0,
-                data,
-            },
-            &mut cipher,
-        )
-        .await?;
-        match read_frame_with(&mut stream, &mut cipher).await? {
-            Some(Frame::Ack { .. }) => pushed += 1,
-            Some(Frame::Error { message }) => return Err(LierError::Protocol(message)),
-            _ => {}
+    }
+
+    for batch in queued.chunks(P2P_PIPELINE_WINDOW) {
+        for &(rel_path, chunk_index) in batch {
+            let full_path = safe_join(local_dir, rel_path)?;
+            let data = read_chunk(&full_path, chunk_index)?;
+            let file_size = fs::metadata(&full_path).map(|m| m.len()).unwrap_or(0);
+            let file_mtime = get_file_mtime(&full_path);
+            let total_chunks = (((file_size as usize) + CHUNK_SIZE - 1) / CHUNK_SIZE.max(1)).max(1);
+            write_frame_with(
+                &mut stream,
+                &Frame::SyncChunkData {
+                    folder_id: folder_id.to_string(),
+                    rel_path: rel_path.clone(),
+                    chunk_index,
+                    total_chunks,
+                    file_mtime,
+                    data,
+                },
+                &mut cipher,
+            )
+            .await?;
+        }
+        for _ in batch {
+            match read_frame_with(&mut stream, &mut cipher).await? {
+                Some(Frame::Ack { .. }) => pushed += 1,
+                Some(Frame::Error { message }) => return Err(LierError::Protocol(message)),
+                _ => {}
+            }
         }
     }
 
@@ -1445,31 +1884,657 @@ async fn sync_folder_from_peer_with_policy(
     };
 
     let mut fetched = 0usize;
-    for (rel_path, chunk_index) in &diff.chunks_to_fetch {
-        if skip_conflicts.contains(rel_path.as_str()) {
-            continue;
+    let to_fetch: Vec<(&String, usize)> = diff
+        .chunks_to_fetch
+        .iter()
+        .filter(|(rel_path, _)| !skip_conflicts.contains(rel_path.as_str()))
+        .map(|(r, idx)| (r, *idx))
+        .collect();
+    for batch in to_fetch.chunks(P2P_PIPELINE_WINDOW) {
+        for &(rel_path, chunk_index) in batch {
+            write_frame_with(
+                &mut stream,
+                &Frame::SyncChunkRequest {
+                    folder_id: folder_id.to_string(),
+                    rel_path: rel_path.clone(),
+                    chunk_index,
+                },
+                &mut cipher,
+            )
+            .await?;
         }
-        write_frame_with(
-            &mut stream,
-            &Frame::SyncChunkRequest {
-                folder_id: folder_id.to_string(),
-                rel_path: rel_path.clone(),
-                chunk_index: *chunk_index,
-            },
-            &mut cipher,
-        )
-        .await?;
-
-        if let Some(Frame::SyncChunkData { data, .. }) =
-            read_frame_with(&mut stream, &mut cipher).await?
-        {
-            let dest = safe_join(local_dir, rel_path)?;
-            write_chunk(&dest, *chunk_index, &data)?;
-            fetched += 1;
+        for &(rel_path, chunk_index) in batch {
+            if let Some(Frame::SyncChunkData {
+                total_chunks,
+                file_mtime,
+                data,
+                ..
+            }) = read_frame_with(&mut stream, &mut cipher).await?
+            {
+                let dest = safe_join(local_dir, rel_path)?;
+                write_chunk(&dest, chunk_index, &data)?;
+                if chunk_index + 1 >= total_chunks && file_mtime > 0 {
+                    let _ = set_file_mtime(&dest, file_mtime);
+                    global_echo_guard().record_write(&dest);
+                }
+                fetched += 1;
+            }
         }
     }
 
     Ok(fetched)
+}
+
+/// Compare a local directory against any folder on a remote peer (one-time comparison).
+pub async fn compare_folders_remote(
+    addr: SocketAddr,
+    identity: &DeviceIdentity,
+    local_dir: &Path,
+    remote_dir: &str,
+    compute_hash: bool,
+    preset: SyncPreset,
+) -> Result<ComparisonResult> {
+    let (left_hash, left_files) = scan_folder(local_dir, compute_hash)?;
+    let (mut stream, mut cipher, _) = connect_secure(addr, identity, Some(8)).await?;
+
+    write_frame_with(
+        &mut stream,
+        &Frame::FolderSyncRequest {
+            folder_path: remote_dir.to_string(),
+            compute_hash,
+        },
+        &mut cipher,
+    )
+    .await?;
+
+    let (right_hash, right_vec) = match read_frame_with(&mut stream, &mut cipher).await? {
+        Some(Frame::FolderSyncResult { root_hash, files }) => (root_hash, files),
+        Some(Frame::Error { message }) => return Err(LierError::Protocol(message)),
+        _ => return Err(LierError::Protocol("Expected FolderSyncResult".into())),
+    };
+
+    let right_files: BTreeMap<String, FolderFileInfo> = right_vec
+        .into_iter()
+        .map(|f| (f.rel_path.clone(), f))
+        .collect();
+
+    Ok(compare_folders(
+        &local_dir.display().to_string(),
+        &left_hash,
+        &left_files,
+        remote_dir,
+        &right_hash,
+        &right_files,
+        preset,
+    ))
+}
+
+/// Execute planned folder sync actions between `local_dir` and a remote peer's `remote_dir`.
+pub async fn execute_sync_remote<F>(
+    addr: SocketAddr,
+    identity: &DeviceIdentity,
+    local_dir: &Path,
+    remote_dir: &str,
+    items: &[ComparisonItem],
+    control: &TransferControl,
+    on_progress: F,
+) -> Result<FolderSyncReport>
+where
+    F: FnMut(FolderSyncProgress),
+{
+    execute_sync_remote_tracked(
+        addr,
+        identity,
+        local_dir,
+        remote_dir,
+        items,
+        control,
+        on_progress,
+        |_| {},
+    )
+    .await
+}
+
+/// Execute planned remote folder sync actions while reporting each completed path for checkpointing.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_sync_remote_tracked<F, D>(
+    addr: SocketAddr,
+    identity: &DeviceIdentity,
+    local_dir: &Path,
+    remote_dir: &str,
+    items: &[ComparisonItem],
+    control: &TransferControl,
+    mut on_progress: F,
+    mut on_item_done: D,
+) -> Result<FolderSyncReport>
+where
+    F: FnMut(FolderSyncProgress),
+    D: FnMut(&str),
+{
+    control.check_or_wait().await?;
+    let actionable: Vec<&ComparisonItem> = items
+        .iter()
+        .filter(|i| resolve_effective_action(i) != SyncAction::Skip)
+        .collect();
+    let total_items = actionable.len();
+    let total_bytes: u64 = actionable
+        .iter()
+        .map(|i| match resolve_effective_action(i) {
+            SyncAction::CopyLeftToRight => i.left.as_ref().map(|f| f.size).unwrap_or(0),
+            SyncAction::CopyRightToLeft => i.right.as_ref().map(|f| f.size).unwrap_or(0),
+            SyncAction::KeepBoth => {
+                i.left.as_ref().map(|f| f.size).unwrap_or(0)
+                    + i.right.as_ref().map(|f| f.size).unwrap_or(0)
+            }
+            _ => 0,
+        })
+        .sum();
+
+    let mut report = FolderSyncReport {
+        skipped: items.len().saturating_sub(total_items),
+        ..Default::default()
+    };
+    if actionable.is_empty() {
+        on_progress(FolderSyncProgress {
+            done_items: 0,
+            total_items: 0,
+            current_path: String::new(),
+            bytes_done: 0,
+            total_bytes: 0,
+        });
+        return Ok(report);
+    }
+
+    let mut done_items = 0usize;
+    let mut bytes_done = 0u64;
+
+    let mut meta_items = Vec::new();
+    let mut transfer_items = Vec::new();
+    for item in actionable {
+        match resolve_effective_action(item) {
+            SyncAction::DeleteLeft | SyncAction::DeleteRight | SyncAction::MoveRight => {
+                meta_items.push(item.clone());
+            }
+            SyncAction::CopyLeftToRight | SyncAction::CopyRightToLeft | SyncAction::KeepBoth => {
+                transfer_items.push(item.clone());
+            }
+            SyncAction::Skip | SyncAction::KeepNewer => {}
+        }
+    }
+
+    // Phase A: metadata operations run on primary connection in order
+    if !meta_items.is_empty() {
+        let (mut stream, mut cipher, _) = connect_secure(addr, identity, None).await?;
+        for item in &meta_items {
+            control.check_or_wait().await?;
+            let eff = resolve_effective_action(item);
+            on_progress(FolderSyncProgress {
+                done_items,
+                total_items,
+                current_path: item.rel_path.clone(),
+                bytes_done,
+                total_bytes,
+            });
+            match eff {
+                SyncAction::DeleteLeft => {
+                    let local_path = safe_join(local_dir, &item.rel_path)?;
+                    global_echo_guard().record_write(&local_path);
+                    if local_path.exists() {
+                        fs::remove_file(&local_path)?;
+                        report.deleted_left += 1;
+                    }
+                    on_item_done(&item.rel_path);
+                }
+                SyncAction::DeleteRight => {
+                    write_frame_with(
+                        &mut stream,
+                        &Frame::FolderSyncDeleteFile {
+                            folder_path: remote_dir.to_string(),
+                            rel_path: item.rel_path.clone(),
+                        },
+                        &mut cipher,
+                    )
+                    .await?;
+                    match read_frame_with(&mut stream, &mut cipher).await? {
+                        Some(Frame::Ack { .. }) => report.deleted_right += 1,
+                        Some(Frame::Error { message }) => return Err(LierError::Protocol(message)),
+                        _ => return Err(LierError::Protocol("Unexpected response to delete".into())),
+                    }
+                    on_item_done(&item.rel_path);
+                }
+                SyncAction::MoveRight => {
+                    let mut moved = false;
+                    if let Some(ref legacy_rel) = item.legacy_right_path {
+                        write_frame_with(
+                            &mut stream,
+                            &Frame::FolderSyncMoveFile {
+                                folder_path: remote_dir.to_string(),
+                                from_rel: legacy_rel.clone(),
+                                to_rel: item.rel_path.clone(),
+                            },
+                            &mut cipher,
+                        )
+                        .await?;
+                        match read_frame_with(&mut stream, &mut cipher).await? {
+                            Some(Frame::Ack { .. }) => {
+                                report.moved_right += 1;
+                                moved = true;
+                            }
+                            Some(Frame::Error { message }) => {
+                                return Err(LierError::Protocol(message));
+                            }
+                            _ => return Err(LierError::Protocol("Unexpected response to move".into())),
+                        }
+                    }
+                    if !moved {
+                        let local_path = safe_join(local_dir, &item.rel_path)?;
+                        if local_path.is_file() {
+                            push_folder_sync_file(
+                                &mut stream,
+                                &mut cipher,
+                                remote_dir,
+                                &item.rel_path,
+                                &local_path,
+                                control,
+                            )
+                            .await?;
+                            bytes_done += item.left.as_ref().map(|f| f.size).unwrap_or(0);
+                            report.moved_right += 1;
+                        }
+                    }
+                    on_item_done(&item.rel_path);
+                }
+                _ => {}
+            }
+            done_items += 1;
+        }
+    }
+
+    // Phase B: parallel P2P worker pool (up to 4 concurrent persistent TLS/encrypted streams)
+    if !transfer_items.is_empty() {
+        let workers = 4usize.min(transfer_items.len());
+        let queue = Arc::new(AsyncMutex::new(VecDeque::from(transfer_items)));
+        let abort_flag = Arc::new(AtomicBool::new(false));
+        let (tx, mut rx) = mpsc::unbounded_channel::<Result<(String, u64, u8)>>();
+        let mut join_set = JoinSet::new();
+
+        for _ in 0..workers {
+            let q = Arc::clone(&queue);
+            let abort = Arc::clone(&abort_flag);
+            let tx_w = tx.clone();
+            let ctrl_w = control.clone();
+            let id_w = identity.clone();
+            let ldir = local_dir.to_path_buf();
+            let rdir = remote_dir.to_string();
+
+            join_set.spawn(async move {
+                let (mut stream, mut cipher, _) = match connect_secure(addr, &id_w, None).await {
+                    Ok(conn) => conn,
+                    Err(e) => {
+                        let _ = tx_w.send(Err(e));
+                        return;
+                    }
+                };
+                loop {
+                    if abort.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if let Err(e) = ctrl_w.check_or_wait().await {
+                        let _ = tx_w.send(Err(e));
+                        break;
+                    }
+                    let next_item = { q.lock().await.pop_front() };
+                    let Some(item) = next_item else {
+                        break;
+                    };
+                    let eff = resolve_effective_action(&item);
+                    let step = async {
+                        let mut kind = 0u8;
+                        let mut transferred = 0u64;
+                        match eff {
+                            SyncAction::CopyLeftToRight => {
+                                let local_path = safe_join(&ldir, &item.rel_path)?;
+                                if local_path.is_file() {
+                                    push_folder_sync_file(
+                                        &mut stream,
+                                        &mut cipher,
+                                        &rdir,
+                                        &item.rel_path,
+                                        &local_path,
+                                        &ctrl_w,
+                                    )
+                                    .await?;
+                                    transferred = item.left.as_ref().map(|f| f.size).unwrap_or(0);
+                                    kind = 1;
+                                }
+                            }
+                            SyncAction::CopyRightToLeft => {
+                                let local_path = safe_join(&ldir, &item.rel_path)?;
+                                let expected_remote = item.right.as_ref().map(|f| (f.size, f.mtime));
+                                pull_folder_sync_file(
+                                    &mut stream,
+                                    &mut cipher,
+                                    &rdir,
+                                    &item.rel_path,
+                                    &local_path,
+                                    expected_remote,
+                                    &ctrl_w,
+                                )
+                                .await?;
+                                transferred = item.right.as_ref().map(|f| f.size).unwrap_or(0);
+                                kind = 2;
+                            }
+                            SyncAction::KeepBoth => {
+                                let local_path = safe_join(&ldir, &item.rel_path)?;
+                                if local_path.exists()
+                                    && let Some(conflict_path) = create_conflict_copy(&local_path)?
+                                {
+                                    global_echo_guard().record_write(&conflict_path);
+                                    let conflict_rel = conflict_path
+                                        .strip_prefix(&ldir)
+                                        .map(|p| p.to_string_lossy().replace('\\', "/"))
+                                        .unwrap_or_else(|_| item.rel_path.clone());
+                                    push_folder_sync_file(
+                                        &mut stream,
+                                        &mut cipher,
+                                        &rdir,
+                                        &conflict_rel,
+                                        &conflict_path,
+                                        &ctrl_w,
+                                    )
+                                    .await?;
+                                }
+                                let expected_remote = item.right.as_ref().map(|f| (f.size, f.mtime));
+                                pull_folder_sync_file(
+                                    &mut stream,
+                                    &mut cipher,
+                                    &rdir,
+                                    &item.rel_path,
+                                    &local_path,
+                                    expected_remote,
+                                    &ctrl_w,
+                                )
+                                .await?;
+                                transferred = item.left.as_ref().map(|f| f.size).unwrap_or(0)
+                                    + item.right.as_ref().map(|f| f.size).unwrap_or(0);
+                                kind = 3;
+                            }
+                            _ => {}
+                        }
+                        Ok::<(String, u64, u8), LierError>((item.rel_path, transferred, kind))
+                    }
+                    .await;
+                    let is_err = step.is_err();
+                    let _ = tx_w.send(step);
+                    if is_err {
+                        break;
+                    }
+                }
+                let _ = stream.shutdown().await;
+            });
+        }
+        drop(tx);
+
+        let mut first_err: Option<LierError> = None;
+        while let Some(msg) = rx.recv().await {
+            match msg {
+                Ok((rel, transferred, kind)) => {
+                    bytes_done += transferred;
+                    done_items += 1;
+                    match kind {
+                        1 => report.copied_left_to_right += 1,
+                        2 => report.copied_right_to_left += 1,
+                        3 => report.conflicts_kept_both += 1,
+                        _ => {}
+                    }
+                    on_item_done(&rel);
+                    on_progress(FolderSyncProgress {
+                        done_items,
+                        total_items,
+                        current_path: rel,
+                        bytes_done,
+                        total_bytes,
+                    });
+                }
+                Err(e) => {
+                    abort_flag.store(true, Ordering::Relaxed);
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        while join_set.join_next().await.is_some() {}
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+    }
+
+    on_progress(FolderSyncProgress {
+        done_items: total_items,
+        total_items,
+        current_path: String::new(),
+        bytes_done: total_bytes,
+        total_bytes,
+    });
+
+    Ok(report)
+}
+
+async fn resolve_folder_sync_root(
+    requested: &str,
+    receive_dir: &Path,
+    folders: &SharedFolderRegistry,
+) -> PathBuf {
+    let trimmed = requested.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("inbox")
+        || trimmed.eq_ignore_ascii_case("downloads")
+    {
+        return receive_dir.to_path_buf();
+    }
+    if let Some(mapped) = folders.get(trimmed).await {
+        return mapped;
+    }
+    PathBuf::from(trimmed)
+}
+
+async fn push_folder_sync_file(
+    stream: &mut TcpStream,
+    cipher: &mut SessionCipher,
+    remote_dir: &str,
+    rel_path: &str,
+    local_path: &Path,
+    control: &TransferControl,
+) -> Result<()> {
+    control.check_or_wait().await?;
+    let file_size = fs::metadata(local_path)?.len();
+    let file_mtime = get_file_mtime(local_path);
+    let sha256 = hash_file(local_path)?;
+    write_frame_with(
+        stream,
+        &Frame::FolderSyncPushFile {
+            folder_path: remote_dir.to_string(),
+            rel_path: rel_path.to_string(),
+            file_size,
+            sha256,
+            file_mtime,
+            resume_offset: 0,
+        },
+        cipher,
+    )
+    .await?;
+
+    let (transfer_id, resume_offset) = match read_frame_with(stream, cipher).await? {
+        Some(Frame::QuickSendAccept {
+            transfer_id,
+            accepted: true,
+            resume_offset,
+        }) => (transfer_id, resume_offset.min(file_size)),
+        Some(Frame::QuickSendAccept {
+            accepted: false, ..
+        }) => {
+            return Err(LierError::Protocol(
+                "Peer rejected folder sync file push".into(),
+            ));
+        }
+        Some(Frame::Error { message }) => return Err(LierError::Protocol(message)),
+        _ => {
+            return Err(LierError::Protocol(
+                "Unexpected response to push offer".into(),
+            ));
+        }
+    };
+
+    let mut file = File::open(local_path)?;
+    if resume_offset > 0 {
+        use std::io::Seek;
+        file.seek(std::io::SeekFrom::Start(resume_offset))?;
+    }
+    let mut buf = vec![0u8; P2P_STREAM_CHUNK];
+    let mut offset = resume_offset;
+    loop {
+        control.check_or_wait().await?;
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        write_frame_with(
+            stream,
+            &Frame::FileChunk {
+                transfer_id: transfer_id.clone(),
+                offset,
+                data: buf[..n].to_vec(),
+            },
+            cipher,
+        )
+        .await?;
+        offset += n as u64;
+    }
+
+    write_frame_with(stream, &Frame::QuickSendDone { transfer_id }, cipher).await?;
+    match read_frame_with(stream, cipher).await? {
+        Some(Frame::Ack { .. }) => Ok(()),
+        Some(Frame::Error { message }) => Err(LierError::Protocol(message)),
+        _ => Err(LierError::Protocol("Expected Ack after file push".into())),
+    }
+}
+
+async fn pull_folder_sync_file(
+    stream: &mut TcpStream,
+    cipher: &mut SessionCipher,
+    remote_dir: &str,
+    rel_path: &str,
+    local_dest: &Path,
+    expected_remote: Option<(u64, i64)>,
+    control: &TransferControl,
+) -> Result<()> {
+    control.check_or_wait().await?;
+    if let Some(parent) = local_dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp_path = temp_part_path(local_dest);
+    let meta_path = part_meta_path(&tmp_path);
+    global_echo_guard().record_write(&tmp_path);
+    global_echo_guard().record_write(local_dest);
+
+    let existing_len = fs::metadata(&tmp_path).map(|m| m.len()).unwrap_or(0);
+    let can_resume = existing_len > 0
+        && expected_remote.is_some_and(|(sz, mt)| {
+            existing_len <= sz
+                && fs::read_to_string(&meta_path)
+                    .map(|s| s.trim() == format!("{sz}:{mt}"))
+                    .unwrap_or(false)
+        });
+    let resume_offset = if can_resume { existing_len } else { 0 };
+
+    write_frame_with(
+        stream,
+        &Frame::FolderSyncPullFile {
+            folder_path: remote_dir.to_string(),
+            rel_path: rel_path.to_string(),
+            resume_offset,
+        },
+        cipher,
+    )
+    .await?;
+
+    let (transfer_id, expected_sha, remote_size, file_mtime) =
+        match read_frame_with(stream, cipher).await? {
+            Some(Frame::QuickSendOffer {
+                transfer_id,
+                sha256,
+                file_size,
+                file_mtime,
+                ..
+            }) => (transfer_id, sha256, file_size, file_mtime),
+            Some(Frame::Error { message }) => return Err(LierError::Protocol(message)),
+            _ => return Err(LierError::Protocol("Expected file offer on pull".into())),
+        };
+
+    let _ = fs::write(&meta_path, format!("{remote_size}:{file_mtime}"));
+    {
+        use std::io::{BufWriter, Seek, Write};
+        let raw_file = if resume_offset > 0 {
+            let mut f = fs::OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .open(&tmp_path)?;
+            f.seek(std::io::SeekFrom::Start(resume_offset))?;
+            f
+        } else {
+            File::create(&tmp_path)?
+        };
+        let mut out = BufWriter::with_capacity(P2P_STREAM_CHUNK, raw_file);
+        let mut first_chunk = true;
+        loop {
+            control.check_or_wait().await?;
+            match read_frame_with(stream, cipher).await? {
+                Some(Frame::FileChunk {
+                    transfer_id: tid,
+                    offset,
+                    data,
+                }) if tid == transfer_id => {
+                    if first_chunk && offset == 0 && resume_offset > 0 {
+                        // Remote restarted from 0 (older peer without resume support)
+                        out.flush()?;
+                        out.get_mut().set_len(0)?;
+                        out.get_mut().seek(std::io::SeekFrom::Start(0))?;
+                    }
+                    first_chunk = false;
+                    global_echo_guard().record_write(&tmp_path);
+                    out.write_all(&data)?;
+                }
+                Some(Frame::QuickSendDone { transfer_id: tid }) if tid == transfer_id => {
+                    out.flush()?;
+                    break;
+                }
+                Some(Frame::Error { message }) => {
+                    let _ = out.flush();
+                    drop(out);
+                    let _ = fs::remove_file(&tmp_path);
+                    let _ = fs::remove_file(&meta_path);
+                    return Err(LierError::Protocol(message));
+                }
+                _ => {
+                    let _ = out.flush();
+                    // Keep tmp_path + meta_path on unexpected EOF/network disconnect so it can resume!
+                    return Err(LierError::Protocol("Unexpected frame during pull".into()));
+                }
+            }
+        }
+    }
+
+    let actual_sha = hash_file(&tmp_path)?;
+    if !expected_sha.is_empty() && actual_sha != expected_sha {
+        let _ = fs::remove_file(&tmp_path);
+        let _ = fs::remove_file(&meta_path);
+        return Err(LierError::IntegrityMismatch(rel_path.to_string()));
+    }
+    let _ = fs::remove_file(&meta_path);
+    promote_part_file(&tmp_path, local_dest, file_mtime)?;
+    Ok(())
 }
 
 /// Measure round-trip connectivity and retrieve remote peer name/OS via `Hello` handshake.
@@ -1862,6 +2927,111 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".sync-conflict-"))
             .collect();
         assert!(conflict_files.is_empty());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn remote_folder_sync_compares_pulls_pushes_and_deletes() {
+        let base = std::env::temp_dir().join(format!("liersync_fsync_{}", Uuid::new_v4()));
+        let remote_dir = base.join("remote");
+        let local_dir = base.join("local");
+        fs::create_dir_all(remote_dir.join("sub")).unwrap();
+        fs::create_dir_all(local_dir.join("sub")).unwrap();
+
+        fs::write(local_dir.join("same.txt"), b"identical-content").unwrap();
+        fs::write(remote_dir.join("same.txt"), b"identical-content").unwrap();
+        fs::write(local_dir.join("only_local.txt"), b"push-me-to-remote").unwrap();
+        fs::write(remote_dir.join("sub/only_remote.txt"), b"pull-me-to-local").unwrap();
+        fs::write(remote_dir.join("stale_remote.txt"), b"delete-me").unwrap();
+
+        let reg = SharedFolderRegistry::new();
+        reg.register("workspace".into(), remote_dir.clone()).await;
+
+        let (ev_tx, mut ev_rx) = mpsc::channel(16);
+        let addr = start_p2p_server_with_options(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            test_identity("Server"),
+            base.join("rx"),
+            reg,
+            ClipboardGuard::new(10),
+            DiscoveryService::new(),
+            SecurityManager::new(SecurityPolicy::default()),
+            ServerOptions::default(),
+            ev_tx,
+        )
+        .await
+        .unwrap();
+
+        let client = test_identity("Client");
+        let mut cmp = compare_folders_remote(
+            addr,
+            &client,
+            &local_dir,
+            "workspace",
+            true,
+            SyncPreset::TwoWay,
+        )
+        .await
+        .unwrap();
+
+        let counts = cmp.counts();
+        assert_eq!(counts.identical, 1);
+        assert_eq!(counts.only_left, 1);
+        assert_eq!(counts.only_right, 2);
+
+        // Customize actions: push only_local.txt, pull sub/only_remote.txt, delete stale_remote.txt
+        for item in &mut cmp.items {
+            if item.rel_path == "stale_remote.txt" {
+                item.action = SyncAction::DeleteRight;
+            }
+        }
+
+        let report = execute_sync_remote(
+            addr,
+            &client,
+            &local_dir,
+            "workspace",
+            &cmp.items,
+            &TransferControl::new(),
+            |_| {},
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(report.copied_left_to_right, 1);
+        assert_eq!(report.copied_right_to_left, 1);
+        assert_eq!(report.deleted_right, 1);
+        assert_eq!(
+            fs::read(remote_dir.join("only_local.txt")).unwrap(),
+            b"push-me-to-remote"
+        );
+        assert_eq!(
+            fs::read(local_dir.join("sub/only_remote.txt")).unwrap(),
+            b"pull-me-to-local"
+        );
+        assert!(!remote_dir.join("stale_remote.txt").exists());
+
+        // Repeat compare must be 100% identical (no mtime drift / no echo re-sync)
+        let cmp2 = compare_folders_remote(
+            addr,
+            &client,
+            &local_dir,
+            "workspace",
+            true,
+            SyncPreset::TwoWay,
+        )
+        .await
+        .unwrap();
+        assert_eq!(cmp2.counts().actionable, 0);
+
+        let mut saw_transfer_activity = false;
+        while let Ok(ev) = ev_rx.try_recv() {
+            if matches!(ev, CoreEvent::TransferActivity { completed: true, .. }) {
+                saw_transfer_activity = true;
+            }
+        }
+        assert!(saw_transfer_activity);
 
         let _ = fs::remove_dir_all(&base);
     }

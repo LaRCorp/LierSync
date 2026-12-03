@@ -1,6 +1,6 @@
 // LierSync — Copyright (C) 2026 LaRevole (LaRCorp) — GPL-3.0-only
 
-use crate::assets::{ICON_FOLDER, ICON_TRASH, icon};
+use crate::assets::{ICON_COPY, ICON_FOLDER, ICON_TRASH, icon};
 use crate::i18n::{PolicyChoice, ThemeChoice, policy_choices, theme_choices, tr};
 use crate::state::{LierSyncApp, Message};
 use crate::theme::{
@@ -317,7 +317,125 @@ pub fn view<'a>(app: &'a LierSyncApp, p: LierPalette) -> Element<'a, Message> {
     .width(Fill)
     .style(surface_card_style);
 
-    scrollable(column![lang_card, security_card, behavior_card, network_card].spacing(10))
-        .height(Fill)
-        .into()
+    let ftp_running = app.ftp_server_handle.is_some();
+    let ftp_card = container(
+        column![
+            row![
+                text(tr(
+                    l,
+                    "Встроенный FTP-сервер (для синхронизации с телефонами/ПК)",
+                    "Built-in FTP Server (sync with phones/PCs)",
+                ))
+                .size(15)
+                .width(Fill),
+                button(
+                    text(if ftp_running {
+                        tr(l, "Остановить FTP", "Stop FTP")
+                    } else {
+                        tr(l, "Запустить FTP", "Start FTP")
+                    })
+                    .size(12)
+                )
+                .on_press(Message::FtpServerToggleStart)
+                .style(if ftp_running {
+                    crimson_btn_style
+                } else {
+                    teal_btn_style
+                }),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            row![
+                text(tr(l, "Папка:", "Root:")).size(12).color(p.text_muted),
+                text_input("D:\\Shares", &app.ftp_server_root)
+                    .on_input(Message::FtpServerRootChanged)
+                    .width(Fill),
+                button(
+                    row![
+                        icon(ICON_FOLDER, 13.0),
+                        text(tr(l, "Обзор", "Browse")).size(12)
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center)
+                )
+                .on_press_maybe((!ftp_running).then_some(Message::PickFtpServerRoot))
+                .style(secondary_btn_style),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            row![
+                text(tr(l, "Порт:", "Port:")).size(12).color(p.text_muted),
+                text_input("2121", &app.ftp_server_port)
+                    .on_input(Message::FtpServerPortChanged)
+                    .width(70),
+                text(tr(l, "Логин:", "User:")).size(12).color(p.text_muted),
+                text_input(tr(l, "опц.", "optional"), &app.ftp_server_user)
+                    .on_input(Message::FtpServerUserChanged)
+                    .width(110),
+                text(tr(l, "Пароль:", "Pass:")).size(12).color(p.text_muted),
+                text_input(tr(l, "опц.", "optional"), &app.ftp_server_pass)
+                    .secure(true)
+                    .on_input(Message::FtpServerPassChanged)
+                    .width(110),
+                checkbox(app.ftp_server_read_only)
+                    .label(tr(l, "Только чтение", "Read-only"))
+                    .on_toggle(Message::FtpServerToggleReadOnly),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            if ftp_running && !app.ftp_server_url.is_empty() {
+                Element::from(
+                    row![
+                        text(format!(
+                            "{}: {}",
+                            tr(l, "Активен на", "Listening on"),
+                            app.ftp_server_url
+                        ))
+                        .size(12)
+                        .color(p.accent_teal)
+                        .width(Fill),
+                        button(
+                            row![
+                                icon(ICON_COPY, 12.0),
+                                text(tr(l, "Копировать URL", "Copy URL")).size(11)
+                            ]
+                            .spacing(4)
+                            .align_y(Alignment::Center)
+                        )
+                        .on_press(Message::CopyFtpServerUrl)
+                        .style(secondary_btn_style),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                )
+            } else {
+                Element::from(
+                    text(tr(
+                        l,
+                        "Пустой логин разрешает анонимное подключение в локальной сети.",
+                        "Empty username allows anonymous LAN login.",
+                    ))
+                    .size(11)
+                    .color(p.text_muted),
+                )
+            }
+        ]
+        .spacing(8),
+    )
+    .padding(14)
+    .width(Fill)
+    .style(surface_card_style);
+
+    scrollable(
+        column![
+            lang_card,
+            security_card,
+            ftp_card,
+            behavior_card,
+            network_card
+        ]
+        .spacing(10),
+    )
+    .height(Fill)
+    .into()
 }

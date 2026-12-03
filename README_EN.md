@@ -1,12 +1,12 @@
 <div align="center">
   <img src="crates/lier-sync-gui/assets/logo_128.png" width="96" height="96" alt="LierSync Logo" />
-  <h1>⚡🔄 LierSync v1.3 — Fast P2P File & Clipboard Sync</h1>
-  <p><strong>Native cross-platform Desktop (Windows / Linux), CLI, and Android utility for fast file transfers, folder synchronization, and shared clipboard powered by Rust</strong></p>
+  <h1>⚡🔄 LierSync v1.4 — Fast P2P File & Clipboard Sync</h1>
+  <p><strong>Native cross-platform Desktop (Windows / Linux), CLI, and Android utility for fast file transfers, one-time & background folder synchronization (Local / P2P / FTP / USB MTP), and shared clipboard powered by Rust</strong></p>
 
   <p>
     <a href="README.md"><img src="https://img.shields.io/badge/Язык-Русский-8B0000?style=flat-square" alt="Русский" /></a>
     <a href="README_EN.md"><img src="https://img.shields.io/badge/Language-English-39C5BB?style=flat-square" alt="English" /></a>
-    <a href="https://github.com/LaRCorp/LierSync/releases"><img src="https://img.shields.io/badge/release-v1.3-39C5BB?style=flat-square" alt="Release v1.3" /></a>
+    <a href="https://github.com/LaRCorp/LierSync/releases"><img src="https://img.shields.io/badge/release-v1.4-39C5BB?style=flat-square" alt="Release v1.4" /></a>
     <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20%7C%20Android-8B0000?style=flat-square" alt="Windows | Linux | Android" />
     <img src="https://img.shields.io/badge/Rust-2024%20%7C%20iced%200.14%20%7C%20Jetpack%20Compose-39C5BB?style=flat-square" alt="Rust + iced + Jetpack Compose" />
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPLv3-10b981?style=flat-square" alt="GPLv3 License" /></a>
@@ -19,10 +19,27 @@ Its shared P2P core is written in **Rust** (`tokio`), the desktop GUI runs on **
 
 ---
 
+## What's New in v1.4
+
+- 📂 **One-Time Folder Sync (Desktop & Android):** dedicated **Folder Sync** tab (`Ctrl+2` on PC, **One-Time** tab on Android) for on-demand dual-pane comparison and batch syncing without a background daemon — featuring **Two-Way** and **Mirror (L→R / R→L)** presets, optional **SHA-256** hashing, conflict resolution modal (`.sync-conflict`), and explicit confirmation before file deletions.
+- 📱🔌 **Sync PC ↔ Phone Over Any Connection + Built-In FTP Server:**
+  - **Local Folder** — compare and mirror two local directories or removable drives.
+  - **Remote Peer (P2P)** — encrypted `ChaCha20-Poly1305` folder sync with any LierSync device.
+  - **FTP Client & Built-In FTP Server** — async FTP client (`EPSV`/`PASV`, `MLSD`/`LIST`, `MDTM`/`MFMT`, `REST`, `STOR`/`RETR`/`DELE`/`RNTO`) plus a **built-in FTP server** on Desktop, Android, and CLI (`ftp-serve`) for effortless Wi-Fi hotspot or USB tethering sync.
+  - **USB Phone (MTP / WPD)** — native Windows Portable Devices (`IPortableDeviceManager`/`IPortableDevice`) COM integration for direct USB-cable sync.
+- 🎛️ **Smart Filters, Category Checkboxes & Batch Selection:**
+  - Combinable filters by status/direction (`Actionable`, `→ Push`, `← Pull`, `Newer Left/Right`, `Moved`, `Conflicts`, `Deletes`, `Skipped`), subfolder, and file extension, plus multi-word smart search with exclusions (`flac !live`).
+  - **Group toggle checkboxes**, **master filtered checkbox**, and per-row checkboxes that remember prior actions (disable an entire group or filtered subset with one click while keeping other filters active).
+  - Range selection via **`Shift + Click`**, batch action bar (`→ Right`, `← Left`, `=> Move`, `!= Both`, `× Skip`, `Del L/R`, `↺ Preset`), and windowed 250-row rendering on Desktop for smooth handling of 4,000+ track libraries.
+- 🔎 **Moved/Legacy Track Matching & Anti-Echo Safety:** detects renamed or moved files across subfolders by size + SHA-256 (`MoveRight` / `RNTO`), preserves source `mtime` across all transports (`std::fs::File::set_modified`, P2P `file_mtime`, FTP `MFMT`/`MDTM`, Android SAF metadata cache), stages writes via `.liersync_part`, and suppresses self-writes with `SyncEchoGuard` so synced files never overwrite originals or re-trigger reverse sync loops.
+- ⏯️ **Pause, Byte-Range Resume & Two-Way Live Feedback:** **Pause / Resume / Cancel** controls and live telemetry (`items`, `bytes`, `speed/s`) on PC and Android, live receiver-side activity banners (P2P + FTP server), partial `.liersync_part` resume (`REST` / `resume_offset`), 45s auto-wait on Wi-Fi drops, and `.liersync-resume.json` session checkpoints for one-click continuation without rescanning.
+- ⚡ **Resource-Driven Speedups & Single-Instance Desktop Lock:** cached `(size, mtime) -> sha256` scan/Merkle indexes (`.liersync-scan-cache.json`, `.liersync-merkle-cache.json`), multi-core parallel hashing (`2..=6` threads), parallel Android SAF mirroring, `TCP_NODELAY` + 512 KiB socket tuning, 256 KiB stream buffers, 8-chunk Merkle pipelining, and 2–4 concurrent transfer workers; Desktop enforces single-instance launch (`SingleInstanceGuard`).
+- 💻 **CLI `folder-compare`, `folder-sync`, `ftp-serve`, `mtp-devices`:** supports local paths, `ftp://[user[:pass]@]host[:port]/path`, and `mtp://<index_or_id>/path`.
+
 ## What's New in v1.3
 
 - ⚡ **Reactive Iced 0.14 UI:** zero-polling `Subscription::run_with` streams for core, UI, and tray events, modular GUI structure (`theme.rs`, `system.rs`, `views/*`), **Dark / Light / System** theme switcher, and collapsible log drawer.
-- 🎯 **Drag & Drop Overlay, Toasts & Shortcuts:** live drop-zone highlight on file hover, auto-dismissing in-app toasts, OS notifications for background receives, and keyboard shortcuts (`Ctrl+1..6`, `Ctrl+V`, `Ctrl+Enter`, `Esc`).
+- 🎯 **Drag & Drop Overlay, Toasts & Shortcuts:** live drop-zone highlight on file hover, auto-dismissing in-app toasts, OS notifications for background receives, and keyboard shortcuts (`Ctrl+1..7`, `Ctrl+V`, `Ctrl+Enter`, `Esc`).
 - ⏯️ **Transfer Control & Telemetry:** per-file and overall progress bars, live speed & ETA, **Pause / Resume / Cancel** buttons, optional **incoming file approval** modal, transfer history search/filter, and one-click retry.
 - 🧩 **`.liersyncignore`, Conflict Policy & Clipboard Preview:** gitignore-style exclusions in Merkle sync & folder watcher, conflict resolution policy (`Keep conflict copy` / `Keep local` / `Take remote`), and live text/PNG clipboard preview.
 - 🪟 **Windows Explorer SendTo & Instant Autostart:** one-click add/remove for **Right-click → Send to → LierSync** (with app icon and single-instance `--send` forwarding via `:8768`), plus non-blocking OS autostart via direct Win32 Registry API (`--minimized`).
@@ -81,6 +98,12 @@ cargo run -p lier-sync-cli -- sync --from 192.168.1.50:47789 --folder-id default
 
 # Push current clipboard contents
 cargo run -p lier-sync-cli -- clipboard --to 192.168.1.50:47789
+
+# One-time folder sync (Local, FTP, or USB MTP) and built-in FTP server
+cargo run -p lier-sync-cli -- mtp-devices
+cargo run -p lier-sync-cli -- folder-compare --left "C:\Music" --right "ftp://192.168.43.1:2121/Music" --hash
+cargo run -p lier-sync-cli -- folder-sync --left "C:\Music" --right "ftp://192.168.43.1:2121/Music" --preset two-way
+cargo run -p lier-sync-cli -- ftp-serve --dir "C:\Music" --port 2121
 ```
 
 ---
@@ -100,22 +123,29 @@ LierSync/
 │   │       ├── config.rs           # AppConfig, TrustedPeer, transfer history, folders
 │   │       ├── discovery.rs        # UDP multicast/broadcast LAN peer discovery (with power_save)
 │   │       ├── ecosystem.rs        # Local HTTP bridge (:8768) & single-instance file queue
+│   │       ├── folder_sync.rs      # Dual-pane diff, scan cache & parallel local sync workers
+│   │       ├── fs_guard.rs         # SyncEchoGuard, mtime preservation, .liersync_part staging, TCP tuning
+│   │       ├── ftp_server.rs       # Built-in async FTP server (MLSD, MDTM/MFMT, REST, live events)
+│   │       ├── ftp_sync.rs         # Async FTP client (EPSV/PASV, REST resume, MFMT, 2 concurrent workers)
 │   │       ├── identity.rs         # Node identity & Downloads\LierSync target path
 │   │       ├── ignore.rs           # .liersyncignore gitignore-style exclusion parser
-│   │       ├── merkle.rs           # 128 KiB block hashing, diff & conflict resolution policy
+│   │       ├── merkle.rs           # Cached 128 KiB Merkle hashing, diff & conflict resolution policy
+│   │       ├── mtp_sync.rs         # Native Windows Portable Devices (USB MTP) integration
 │   │       ├── protocol.rs         # Binary wire protocol, encryption & pairing frames
+│   │       ├── resume.rs           # .liersync-resume.json checkpoints & network-drop recovery
 │   │       ├── security.rs         # X25519 + ChaCha20-Poly1305, PIN pairing, QR URI/PNG
-│   │       ├── transport.rs        # TCP P2P server, Quick Send (Pause/Cancel), approval, clipboard
-│   │       └── watcher.rs          # Folder watcher with add/edit/delete change events
+│   │       ├── transport.rs        # TCP P2P server, Quick Send, 4-worker folder sync, chunk pipelining
+│   │       └── watcher.rs          # Folder watcher with SyncEchoGuard anti-loop filtering
 │   ├── lier-sync-cli/              # Console client & headless node
 │   ├── lier-sync-gui/              # Native desktop GUI (iced 0.14 + tray + Win32 Registry/SendTo)
+│   │   └── src/views/folder_sync.rs # One-time sync view (filters, checkboxes, batch ops, FTP server)
 │   └── lier-sync-android/          # JNI bridge for the Android client
 ├── mobile/                         # Android client (Kotlin + Jetpack Compose)
 │   ├── app/src/main/
 │   │   ├── java/org/larevole/liersync/
 │   │   │   ├── nativebridge/       # LierSyncNative.kt (JNI bindings to Rust)
-│   │   │   ├── service/            # LierSyncService, BluetoothSyncManager, TileService
-│   │   │   └── ui/                 # MainActivity, QrScannerActivity, ShareReceiverActivity, ClipboardSyncActivity
+│   │   │   ├── service/            # LierSyncService (parallel SAF cache, FileObserver), Bluetooth, TileService
+│   │   │   └── ui/                 # MainActivity, OneTimeSyncTab, QrScannerActivity, ShareReceiverActivity
 │   │   └── AndroidManifest.xml
 │   ├── build_rust_android.ps1      # cargo-ndk build script for .so libraries
 │   └── build.gradle.kts

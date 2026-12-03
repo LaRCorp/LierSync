@@ -107,18 +107,18 @@ import org.larevole.liersync.service.MobileSharedFolder
 import org.larevole.liersync.service.tr
 import java.io.File
 
-private val BgBase = Color(0xFF121316)
-private val BgSurface = Color(0xFF1A1B20)
-private val BgElevated = Color(0xFF24262E)
-private val BorderSubtle = Color(0xFF333642)
-private val AccentTeal = Color(0xFF39C5BB)
-private val AccentRed = Color(0xFF8B0000)
-private val TextMain = Color(0xFFE0E2EC)
-private val TextMuted = Color(0xFF9EA2B0)
+internal val BgBase = Color(0xFF121316)
+internal val BgSurface = Color(0xFF1A1B20)
+internal val BgElevated = Color(0xFF24262E)
+internal val BorderSubtle = Color(0xFF333642)
+internal val AccentTeal = Color(0xFF39C5BB)
+internal val AccentRed = Color(0xFF8B0000)
+internal val TextMain = Color(0xFFE0E2EC)
+internal val TextMuted = Color(0xFF9EA2B0)
 
-private val CardBorder = BorderStroke(1.dp, BorderSubtle)
-private val TealBorder = BorderStroke(1.dp, AccentTeal)
-private val CardShape = RoundedCornerShape(10.dp)
+internal val CardBorder = BorderStroke(1.dp, BorderSubtle)
+internal val TealBorder = BorderStroke(1.dp, AccentTeal)
+internal val CardShape = RoundedCornerShape(10.dp)
 
 private val LierThemeColors = darkColorScheme(
     primary = AccentTeal,
@@ -191,7 +191,7 @@ private fun formatMyAddress(nodeInfo: NodeInfo?, lang: String = LierSyncState.la
     return "$ip:${nodeInfo.p2pPort}"
 }
 
-private fun copyToPhoneClipboard(context: Context, text: String, label: String) {
+internal fun copyToPhoneClipboard(context: Context, text: String, label: String) {
     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
     cm?.setPrimaryClip(ClipData.newPlainText(label, text))
     LierSyncState.addLog("${tr(LierSyncState.language.value, "Скопировано", "Copied")}: $text")
@@ -240,28 +240,35 @@ fun LierSyncMobileApp() {
                     onClick = { selectedTab = 0 },
                     colors = itemColors,
                     icon = { Icon(LierIcons.Send, contentDescription = tr(lang, "Отправка", "Send"), modifier = Modifier.size(20.dp)) },
-                    label = { Text(tr(lang, "Отправка", "Send")) }
+                    label = { Text(tr(lang, "Отпр.", "Send"), maxLines = 1, softWrap = false) }
                 )
                 NavigationBarItem(
                     selected = selectedTab == 1,
                     onClick = { selectedTab = 1 },
                     colors = itemColors,
-                    icon = { Icon(LierIcons.Sync, contentDescription = tr(lang, "Синхронизация", "Sync"), modifier = Modifier.size(20.dp)) },
-                    label = { Text(tr(lang, "Синхр.", "Sync")) }
+                    icon = { Icon(LierIcons.Folder, contentDescription = tr(lang, "Разовая", "Once"), modifier = Modifier.size(20.dp)) },
+                    label = { Text(tr(lang, "Разовая", "Once"), maxLines = 1, softWrap = false) }
                 )
                 NavigationBarItem(
                     selected = selectedTab == 2,
                     onClick = { selectedTab = 2 },
                     colors = itemColors,
-                    icon = { Icon(LierIcons.Clipboard, contentDescription = tr(lang, "Буфер", "Clipboard"), modifier = Modifier.size(20.dp)) },
-                    label = { Text(tr(lang, "Буфер", "Clipboard")) }
+                    icon = { Icon(LierIcons.Sync, contentDescription = tr(lang, "Автосинхр.", "Auto"), modifier = Modifier.size(20.dp)) },
+                    label = { Text(tr(lang, "Авто", "Auto"), maxLines = 1, softWrap = false) }
                 )
                 NavigationBarItem(
                     selected = selectedTab == 3,
                     onClick = { selectedTab = 3 },
                     colors = itemColors,
-                    icon = { Icon(LierIcons.Channels, contentDescription = tr(lang, "Каналы", "Channels"), modifier = Modifier.size(20.dp)) },
-                    label = { Text(tr(lang, "Каналы", "Channels")) }
+                    icon = { Icon(LierIcons.Clipboard, contentDescription = tr(lang, "Буфер", "Clip"), modifier = Modifier.size(20.dp)) },
+                    label = { Text(tr(lang, "Буфер", "Clip"), maxLines = 1, softWrap = false) }
+                )
+                NavigationBarItem(
+                    selected = selectedTab == 4,
+                    onClick = { selectedTab = 4 },
+                    colors = itemColors,
+                    icon = { Icon(LierIcons.Channels, contentDescription = tr(lang, "Каналы", "Links"), modifier = Modifier.size(20.dp)) },
+                    label = { Text(tr(lang, "Каналы", "Links"), maxLines = 1, softWrap = false) }
                 )
             }
         }
@@ -274,9 +281,10 @@ fun LierSyncMobileApp() {
         ) {
             when (selectedTab) {
                 0 -> QuickSendScreen()
-                1 -> FolderSyncScreen()
-                2 -> ClipboardScreen()
-                3 -> ChannelsScreen()
+                1 -> OneTimeFolderSyncScreen()
+                2 -> FolderSyncScreen()
+                3 -> ClipboardScreen()
+                4 -> ChannelsScreen()
             }
         }
     }
@@ -330,7 +338,7 @@ private fun LierTopBar(
                         border = BorderStroke(1.dp, AccentTeal.copy(alpha = 0.35f))
                     ) {
                         Text(
-                            "v1.3",
+                            "v1.4",
                             color = AccentTeal,
                             style = MaterialTheme.typography.labelSmall,
                             modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
@@ -645,6 +653,8 @@ private fun SettingsDialog(lang: String, onDismiss: () -> Unit) {
                     }
                 }
 
+                BuiltInFtpServerCard(lang = lang)
+
                 Text(
                     "${tr(lang, "Папка приёма", "Downloads folder")}: Download/LierSync",
                     style = MaterialTheme.typography.bodySmall,
@@ -704,7 +714,7 @@ private fun AboutDialog(lang: String, onDismiss: () -> Unit) {
         },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("${tr(lang, "Версия", "Version")}: 1.3", color = AccentTeal, fontWeight = FontWeight.SemiBold)
+                Text("${tr(lang, "Версия", "Version")}: 1.4", color = AccentTeal, fontWeight = FontWeight.SemiBold)
                 Text("${tr(lang, "Разработчик", "Developer")}: LaRevole (LaRCorp)", color = TextMain)
                 Text("${tr(lang, "Лицензия", "License")}: GNU GPLv3 (GPL-3.0-only)", color = TextMuted)
                 Text("${tr(lang, "Сохранение файлов", "Saved files")}: Download/LierSync", color = TextMuted)
@@ -722,7 +732,7 @@ private fun AboutDialog(lang: String, onDismiss: () -> Unit) {
 }
 
 @Composable
-private fun LierCard(content: @Composable () -> Unit) {
+internal fun LierCard(content: @Composable () -> Unit) {
     Column(
         modifier = Modifier
             .fillMaxWidth()

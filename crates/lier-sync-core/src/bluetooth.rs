@@ -514,6 +514,7 @@ fn handle_bt_client<S: Read + Write>(
                 rel_path,
                 file_size,
                 sha256,
+                ..
             } => {
                 if security.whitelist_only() && !peer_trusted {
                     write_sync_frame(
@@ -521,6 +522,7 @@ fn handle_bt_client<S: Read + Write>(
                         &Frame::QuickSendAccept {
                             transfer_id,
                             accepted: false,
+                            resume_offset: 0,
                         },
                     )?;
                     continue;
@@ -544,6 +546,7 @@ fn handle_bt_client<S: Read + Write>(
                     &Frame::QuickSendAccept {
                         transfer_id,
                         accepted: true,
+                        resume_offset: 0,
                     },
                 )?;
             }
@@ -775,6 +778,7 @@ pub async fn send_bluetooth_quick_batch(
                         rel_path: Some(item.rel_path.clone()),
                         file_size: item.size,
                         sha256,
+                        file_mtime: crate::fs_guard::get_file_mtime(&item.abs_path),
                     },
                 )?;
                 match read_sync_frame(&mut stream)? {

@@ -12,7 +12,7 @@ use crate::merkle::{CHUNK_SIZE, hash_bytes, hash_file};
 #[cfg(windows)]
 use crate::protocol::Frame;
 use crate::security::SecurityManager;
-use crate::transport::CoreEvent;
+use crate::transport::{CoreEvent, ServerOptions, TransferControl, TransferProgress};
 #[cfg(windows)]
 use crate::transport::{DEFAULT_P2P_PORT, expand_paths_for_send};
 use serde::{Deserialize, Serialize};
@@ -25,7 +25,11 @@ use std::io::{Read, Write};
 #[cfg(windows)]
 use std::path::Path;
 use std::path::PathBuf;
+#[cfg(windows)]
+use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
+#[cfg(windows)]
+use tokio::sync::oneshot;
 #[cfg(windows)]
 use uuid::Uuid;
 
@@ -272,6 +276,7 @@ mod win_bt {
         receive_dir: PathBuf,
         clipboard_guard: ClipboardGuard,
         security: SecurityManager,
+        options: ServerOptions,
         events: mpsc::Sender<CoreEvent>,
     ) -> Result<()> {
         if !has_radio() {
@@ -353,10 +358,11 @@ mod win_bt {
                     let rx_dir = receive_dir.clone();
                     let cb = clipboard_guard.clone();
                     let sec = security.clone();
+                    let opts = options.clone();
                     let ev = events.clone();
                     std::thread::spawn(move || {
                         let stream = BthSocketStream { sock: client };
-                        let _ = handle_bt_client(stream, id, rx_dir, cb, sec, ev);
+                        let _ = handle_bt_client(stream, id, rx_dir, cb, sec, opts, ev);
                     });
                 }
             })
@@ -372,10 +378,12 @@ fn handle_bt_client<S: Read + Write>(
     receive_dir: PathBuf,
     clipboard_guard: ClipboardGuard,
     security: SecurityManager,
+    options: ServerOptions,
     events: mpsc::Sender<CoreEvent>,
 ) -> Result<()> {
     let mut peer_name = "Bluetooth-Peer".to_string();
     let mut peer_trusted = !security.whitelist_only();
+    let mut peer_paired = false;
     let mut active_transfers: HashMap<String, (PathBuf, Option<String>, String, u64, File)> =
         HashMap::new();
 
@@ -388,8 +396,9 @@ fn handle_bt_client<S: Read + Write>(
                 ..
             } => {
                 peer_name = device_name;
+                peer_paired = security.is_trusted(&device_id, &fingerprint);
                 peer_trusted = if security.whitelist_only() {
-                    security.is_trusted(&device_id, &fingerprint)
+                    peer_paired
                 } else {
                     true
                 };
@@ -527,6 +536,47 @@ fn handle_bt_client<S: Read + Write>(
                     )?;
                     continue;
                 }
+                if options.should_ask_incoming(peer_paired) {
+                    let (tx, mut rx) = oneshot::channel();
+                    let req = CoreEvent::IncomingTransferRequest {
+                        transfer_id: transfer_id.clone(),
+                        from_peer: format!("{peer_name} (BT)"),
+                        peer_trusted: peer_paired,
+                        medium: "Bluetooth".to_string(),
+                        file_name: file_name.clone(),
+                        rel_path: rel_path.clone(),
+                        file_size,
+                        responder: Arc::new(Mutex::new(Some(tx))),
+                    };
+                    let mut allowed = false;
+                    if events.blocking_send(req).is_ok() {
+                        let deadline =
+                            std::time::Instant::now() + std::time::Duration::from_secs(120);
+                        while std::time::Instant::now() < deadline {
+                            match rx.try_recv() {
+                                Ok(v) => {
+                                    allowed = v;
+                                    break;
+                                }
+                                Err(oneshot::error::TryRecvError::Empty) => {
+                                    std::thread::sleep(std::time::Duration::from_millis(50));
+                                }
+                                Err(oneshot::error::TryRecvError::Closed) => break,
+                            }
+                        }
+                    }
+                    if !allowed {
+                        write_sync_frame(
+                            &mut stream,
+                            &Frame::QuickSendAccept {
+                                transfer_id,
+                                accepted: false,
+                                resume_offset: 0,
+                            },
+                        )?;
+                        continue;
+                    }
+                }
                 fs::create_dir_all(&receive_dir)?;
                 let safe_name = Path::new(&file_name)
                     .file_name()
@@ -627,13 +677,45 @@ pub fn start_bluetooth_server(
     security: SecurityManager,
     events: mpsc::Sender<CoreEvent>,
 ) -> Result<()> {
+    start_bluetooth_server_with_options(
+        identity,
+        receive_dir,
+        clipboard_guard,
+        security,
+        ServerOptions::default(),
+        events,
+    )
+}
+
+pub fn start_bluetooth_server_with_options(
+    identity: DeviceIdentity,
+    receive_dir: PathBuf,
+    clipboard_guard: ClipboardGuard,
+    security: SecurityManager,
+    options: ServerOptions,
+    events: mpsc::Sender<CoreEvent>,
+) -> Result<()> {
     #[cfg(windows)]
     {
-        win_bt::start_rfcomm_server(identity, receive_dir, clipboard_guard, security, events)
+        win_bt::start_rfcomm_server(
+            identity,
+            receive_dir,
+            clipboard_guard,
+            security,
+            options,
+            events,
+        )
     }
     #[cfg(not(windows))]
     {
-        let _ = (identity, receive_dir, clipboard_guard, security, events);
+        let _ = (
+            identity,
+            receive_dir,
+            clipboard_guard,
+            security,
+            options,
+            events,
+        );
         Ok(())
     }
 }
@@ -741,13 +823,35 @@ pub async fn send_bluetooth_quick_batch(
     identity: DeviceIdentity,
     paths: Vec<PathBuf>,
 ) -> Result<usize> {
+    let ctrl = TransferControl::new();
+    send_bluetooth_quick_batch_controlled(mac, identity, paths, &ctrl, |_| {}).await
+}
+
+pub async fn send_bluetooth_quick_batch_controlled<F>(
+    mac: String,
+    identity: DeviceIdentity,
+    paths: Vec<PathBuf>,
+    control: &TransferControl,
+    mut on_progress: F,
+) -> Result<usize>
+where
+    F: FnMut(TransferProgress) + Send + 'static,
+{
+    let control = control.clone();
     tokio::task::spawn_blocking(move || {
         #[cfg(windows)]
         {
+            if control.is_cancelled() {
+                return Err(LierError::Cancelled);
+            }
             let items = expand_paths_for_send(&paths)?;
             if items.is_empty() {
                 return Ok(0);
             }
+            let total_bytes: u64 = items.iter().map(|i| i.size).sum();
+            let total_files = items.len();
+            let mut sent_bytes_all = 0u64;
+
             let mut stream = win_bt::connect_rfcomm(&mac)?;
             write_sync_frame(
                 &mut stream,
@@ -761,7 +865,16 @@ pub async fn send_bluetooth_quick_batch(
             )?;
             let _ = read_sync_frame(&mut stream)?;
             let mut buf = vec![0u8; CHUNK_SIZE];
-            for item in &items {
+            for (idx, item) in items.iter().enumerate() {
+                if control.is_cancelled() {
+                    return Err(LierError::Cancelled);
+                }
+                while control.is_paused() {
+                    if control.is_cancelled() {
+                        return Err(LierError::Cancelled);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
                 let sha256 = hash_file(&item.abs_path)?;
                 let transfer_id = Uuid::new_v4().to_string();
                 let file_name = item
@@ -783,11 +896,36 @@ pub async fn send_bluetooth_quick_batch(
                 )?;
                 match read_sync_frame(&mut stream)? {
                     Some(Frame::QuickSendAccept { accepted: true, .. }) => {}
+                    Some(Frame::QuickSendAccept {
+                        accepted: false, ..
+                    }) => {
+                        return Err(LierError::Protocol(
+                            "Bluetooth peer rejected transfer".into(),
+                        ));
+                    }
                     _ => return Err(LierError::Protocol("Bluetooth peer rejected file".into())),
                 }
+                on_progress(TransferProgress {
+                    file_index: idx + 1,
+                    total_files,
+                    file_sent_bytes: 0,
+                    file_total_bytes: item.size,
+                    total_sent_bytes: sent_bytes_all,
+                    total_bytes,
+                    rel_path: item.rel_path.clone(),
+                });
                 let mut file = File::open(&item.abs_path)?;
                 let mut offset = 0u64;
                 loop {
+                    if control.is_cancelled() {
+                        return Err(LierError::Cancelled);
+                    }
+                    while control.is_paused() {
+                        if control.is_cancelled() {
+                            return Err(LierError::Cancelled);
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
                     let n = file.read(&mut buf)?;
                     if n == 0 {
                         break;
@@ -801,6 +939,16 @@ pub async fn send_bluetooth_quick_batch(
                         },
                     )?;
                     offset += n as u64;
+                    sent_bytes_all += n as u64;
+                    on_progress(TransferProgress {
+                        file_index: idx + 1,
+                        total_files,
+                        file_sent_bytes: offset,
+                        file_total_bytes: item.size,
+                        total_sent_bytes: sent_bytes_all,
+                        total_bytes,
+                        rel_path: item.rel_path.clone(),
+                    });
                 }
                 write_sync_frame(&mut stream, &Frame::QuickSendDone { transfer_id })?;
                 let _ = read_sync_frame(&mut stream)?;
@@ -809,7 +957,7 @@ pub async fn send_bluetooth_quick_batch(
         }
         #[cfg(not(windows))]
         {
-            let _ = (mac, identity, paths);
+            let _ = (mac, identity, paths, control, &mut on_progress);
             Err(LierError::Protocol(
                 "Bluetooth RFCOMM requires Android or Windows".into(),
             ))

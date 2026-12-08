@@ -8,14 +8,15 @@ use lier_sync_core::{
     AppLanguage, AppTheme, BluetoothPeerInfo, ChannelDescriptor, ChannelPolicy, ClipboardGuard,
     ComparisonItem, ComparisonResult, ConflictResolutionPolicy, CoreEvent, DeviceIdentity,
     DiffStatus, EcosystemAppStatus, FolderChangeEvent, FolderSyncProgress, FolderSyncReport,
-    FtpServerEvent, FtpServerHandle, MtpDeviceInfo, PeerInfo, SecurityManager,
-    SharedFolderRegistry, SyncAction, SyncCheckpoint, SyncDirection, SyncPreset, SyncPreview,
-    TransferControl, TransferProgress, TransferRecord, default_action_for,
+    FtpServerEvent, FtpServerHandle, FtpTargetConfig, IncomingTransferPolicy, LegacyFilePolicy,
+    MtpDeviceInfo, PeerInfo, SecurityManager, SharedFolderRegistry, SyncAction, SyncCheckpoint,
+    SyncDirection, SyncEndpoint, SyncPreset, SyncPreview, TransferControl, TransferProgress,
+    TransferRecord, default_action_for,
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU8};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::sync::{mpsc, oneshot};
@@ -37,6 +38,133 @@ pub enum FolderSyncTargetMode {
     Remote,
     Ftp,
     Mtp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuickSendTargetMode {
+    Peer,
+    Bluetooth,
+    Ftp,
+    Mtp,
+    Local,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncFolderTargetMode {
+    Peer,
+    Local,
+    Ftp,
+    Mtp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetContext {
+    QuickSend,
+    NewSyncFolder,
+}
+
+#[derive(Debug, Clone)]
+pub struct EndpointDraft {
+    pub peer_idx: Option<usize>,
+    pub peer_addr: String,
+    pub peer_remote_folder: String,
+    pub local_path: String,
+    pub ftp_host: String,
+    pub ftp_port: String,
+    pub ftp_user: String,
+    pub ftp_pass: String,
+    pub ftp_path: String,
+    pub mtp_selected_idx: Option<usize>,
+    pub mtp_path: String,
+}
+
+impl EndpointDraft {
+    pub fn with_default_addr(default_addr: String) -> Self {
+        Self {
+            peer_idx: None,
+            peer_addr: default_addr,
+            peer_remote_folder: String::new(),
+            local_path: String::new(),
+            ftp_host: "192.168.43.1".to_string(),
+            ftp_port: "2121".to_string(),
+            ftp_user: String::new(),
+            ftp_pass: String::new(),
+            ftp_path: "/".to_string(),
+            mtp_selected_idx: Some(0),
+            mtp_path: "Internal shared storage/Download/LierSync".to_string(),
+        }
+    }
+
+    pub fn resolve_peer_addr(&self, peers: &[PeerInfo]) -> Option<SocketAddr> {
+        if let Some(idx) = self.peer_idx
+            && let Some(peer) = peers.get(idx)
+        {
+            return Some(peer.addr);
+        }
+        self.peer_addr.trim().parse::<SocketAddr>().ok()
+    }
+
+    pub fn build_ftp_config(&self) -> std::result::Result<FtpTargetConfig, ()> {
+        let host = self.ftp_host.trim().to_string();
+        if host.is_empty() {
+            return Err(());
+        }
+        let port = self.ftp_port.trim().parse::<u16>().map_err(|_| ())?;
+        Ok(FtpTargetConfig {
+            host,
+            port,
+            username: self.ftp_user.trim().to_string(),
+            password: self.ftp_pass.clone(),
+            remote_dir: if self.ftp_path.trim().is_empty() {
+                "/".to_string()
+            } else {
+                self.ftp_path.trim().to_string()
+            },
+        })
+    }
+
+    pub fn to_sync_endpoint(
+        &self,
+        mode: SyncFolderTargetMode,
+        peers: &[PeerInfo],
+        mtp_devices: &[MtpDeviceInfo],
+    ) -> std::result::Result<SyncEndpoint, &'static str> {
+        match mode {
+            SyncFolderTargetMode::Peer => {
+                let Some(addr) = self.resolve_peer_addr(peers) else {
+                    return Err("invalid_peer");
+                };
+                let rf = self.peer_remote_folder.trim().to_string();
+                Ok(SyncEndpoint::Peer {
+                    addr: addr.to_string(),
+                    remote_folder: if rf.is_empty() { None } else { Some(rf) },
+                })
+            }
+            SyncFolderTargetMode::Local => {
+                let p = self.local_path.trim().to_string();
+                if p.is_empty() {
+                    return Err("empty_local");
+                }
+                Ok(SyncEndpoint::Local { path: p })
+            }
+            SyncFolderTargetMode::Ftp => {
+                let Ok(cfg) = self.build_ftp_config() else {
+                    return Err("invalid_ftp");
+                };
+                Ok(SyncEndpoint::from_ftp_config(&cfg))
+            }
+            SyncFolderTargetMode::Mtp => {
+                let Some(dev) = self.mtp_selected_idx.and_then(|i| mtp_devices.get(i)) else {
+                    return Err("no_mtp");
+                };
+                Ok(SyncEndpoint::Mtp {
+                    device_id: dev.device_id.clone(),
+                    device_label: dev.display_label(),
+                    subpath: self.mtp_path.trim().to_string(),
+                })
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,10 +257,16 @@ pub struct SharedFolderItem {
     pub path: PathBuf,
     pub status: String,
     pub remote_addr: String,
+    pub target: SyncEndpoint,
     pub auto_sync: Arc<AtomicBool>,
     pub direction: SyncDirection,
+    pub legacy_policy: LegacyFilePolicy,
+    pub legacy_flag: Arc<std::sync::atomic::AtomicU8>,
     pub last_preview: Option<SyncPreview>,
+    pub legacy_preview_count: usize,
     pub conflict_policy: ConflictResolutionPolicy,
+    pub conflict_flag: Arc<std::sync::atomic::AtomicU8>,
+    pub sync_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -154,6 +288,8 @@ pub struct ToastItem {
 pub struct PendingIncomingOffer {
     pub transfer_id: String,
     pub from_peer: String,
+    pub peer_trusted: bool,
+    pub medium: String,
     pub file_name: String,
     pub rel_path: Option<String>,
     pub file_size: u64,
@@ -189,7 +325,7 @@ pub enum UiUpdate {
     Log(String),
     FolderStatus(String, String),
     FolderChanged(FolderChangeEvent),
-    FolderPreview(String, SyncPreview),
+    FolderPreview(String, SyncPreview, usize),
     PingResult {
         addr: SocketAddr,
         latency_ms: Option<u128>,
@@ -231,7 +367,6 @@ pub enum Message {
     HideToTray,
     ExitApp,
     SelectTab(ActiveTab),
-    SelectPeer(usize),
     ManualAddrChanged(String),
     CopyMyAddress,
     PingTarget,
@@ -253,19 +388,41 @@ pub enum Message {
     HistoryFilterChanged(HistoryFilter),
     RetryTransfer(PathBuf),
     SendBatch,
+    QuickSendPull,
+    QuickSendModeChanged(QuickSendTargetMode),
     TogglePauseTransfer,
     CancelTransfer,
     RespondIncomingTransfer(String, bool),
+    RespondIncomingTransferAll(String, bool),
+    ConfirmOutgoingSend(bool),
+
+    // Shared Endpoint Draft Inputs (QuickSend / NewSyncFolder)
+    DraftPeerSelected(TargetContext, usize),
+    DraftPeerAddrChanged(TargetContext, String),
+    DraftPeerRemoteChanged(TargetContext, String),
+    DraftLocalChanged(TargetContext, String),
+    DraftPickLocal(TargetContext),
+    DraftLocalPicked(TargetContext, Option<PathBuf>),
+    DraftFtpHostChanged(TargetContext, String),
+    DraftFtpPortChanged(TargetContext, String),
+    DraftFtpUserChanged(TargetContext, String),
+    DraftFtpPassChanged(TargetContext, String),
+    DraftFtpPathChanged(TargetContext, String),
+    DraftMtpSelect(TargetContext, usize),
+    DraftMtpPathChanged(TargetContext, String),
 
     // Folder Sync
     NewFolderIdChanged(String),
-    NewFolderRemoteChanged(String),
     NewFolderDirectionSelected(SyncDirection),
+    NewFolderModeChanged(SyncFolderTargetMode),
+    NewFolderLegacyPolicySelected(LegacyFilePolicy),
+    NewFolderConflictPolicySelected(ConflictResolutionPolicy),
     PickSyncFolder,
     SyncFolderPicked(Option<PathBuf>),
     ToggleFolderAuto(usize, bool),
     ChangeFolderDirection(usize, SyncDirection),
     ChangeFolderConflictPolicy(usize, ConflictResolutionPolicy),
+    ChangeFolderLegacyPolicy(usize, LegacyFilePolicy),
     OpenOrCreateIgnoreFile(usize),
     RemoveFolder(usize),
     CompareFolder(usize),
@@ -284,7 +441,8 @@ pub enum Message {
     SelectLanguage(AppLanguage),
     SelectTheme(AppTheme),
     ToggleMinimizeToTray(bool),
-    ToggleConfirmIncoming(bool),
+    SelectIncomingPolicy(IncomingTransferPolicy),
+    ToggleConfirmOutgoing(bool),
     ToggleNotifyOnReceive(bool),
     ToggleAutostart(bool),
     AutostartResult(bool, std::result::Result<(), String>),
@@ -412,7 +570,15 @@ pub struct LierSyncApp {
 
     pub confirm_incoming_files: bool,
     pub confirm_incoming_flag: Arc<AtomicBool>,
+    pub incoming_policy: IncomingTransferPolicy,
+    pub incoming_policy_atomic: Arc<AtomicU8>,
+    pub confirm_outgoing_send: bool,
+    pub outgoing_confirm_modal: bool,
     pub pending_incoming: Vec<PendingIncomingOffer>,
+    pub batch_peer_decisions: HashMap<String, (bool, Instant)>,
+
+    pub qs_target_mode: QuickSendTargetMode,
+    pub qs_draft: EndpointDraft,
 
     pub minimize_to_tray_on_close: bool,
     pub notify_on_receive: bool,
@@ -423,6 +589,10 @@ pub struct LierSyncApp {
     pub new_folder_id: String,
     pub new_folder_remote: String,
     pub new_folder_direction: SyncDirection,
+    pub new_folder_target_mode: SyncFolderTargetMode,
+    pub new_folder_draft: EndpointDraft,
+    pub new_folder_legacy_policy: LegacyFilePolicy,
+    pub new_folder_conflict_policy: ConflictResolutionPolicy,
     pub folder_registry: SharedFolderRegistry,
 
     // One-time Folder Sync
@@ -574,11 +744,7 @@ pub fn extract_folder_and_ext_options(items: &[ComparisonItem]) -> (Vec<String>,
         } else {
             dirs.insert("(root)".to_string());
         }
-        let fname = item
-            .rel_path
-            .rsplit('/')
-            .next()
-            .unwrap_or(&item.rel_path);
+        let fname = item.rel_path.rsplit('/').next().unwrap_or(&item.rel_path);
         if let Some((_, ext)) = fname.rsplit_once('.')
             && !ext.is_empty()
             && ext.len() <= 10
@@ -616,7 +782,9 @@ pub fn set_item_enabled(
                         DiffStatus::Moved => SyncAction::MoveRight,
                         DiffStatus::OnlyLeft => SyncAction::CopyLeftToRight,
                         DiffStatus::OnlyRight => SyncAction::CopyRightToLeft,
-                        DiffStatus::Different | DiffStatus::Identical => SyncAction::CopyLeftToRight,
+                        DiffStatus::Different | DiffStatus::Identical => {
+                            SyncAction::CopyLeftToRight
+                        }
                     }
                 }
             });
@@ -647,8 +815,7 @@ fn matches_search_query(rel_path: &str, legacy_path: Option<&str>, search: &str)
             continue;
         }
         let pat_low = pat.to_lowercase();
-        let hit = low.contains(&pat_low)
-            || leg_low.as_ref().is_some_and(|l| l.contains(&pat_low));
+        let hit = low.contains(&pat_low) || leg_low.as_ref().is_some_and(|l| l.contains(&pat_low));
         if neg && hit {
             return false;
         }
@@ -690,7 +857,10 @@ pub fn filtered_folder_sync_items<'a>(
                 }
                 FolderSyncFilter::Conflicts => item.status == DiffStatus::Conflict,
                 FolderSyncFilter::Deletes => {
-                    matches!(item.action, SyncAction::DeleteLeft | SyncAction::DeleteRight)
+                    matches!(
+                        item.action,
+                        SyncAction::DeleteLeft | SyncAction::DeleteRight
+                    )
                 }
                 FolderSyncFilter::Skipped => {
                     item.action == SyncAction::Skip && item.status != DiffStatus::Identical
@@ -710,11 +880,7 @@ pub fn filtered_folder_sync_items<'a>(
                 }
             }
             if !ext_filter.is_empty() {
-                let fname = item
-                    .rel_path
-                    .rsplit('/')
-                    .next()
-                    .unwrap_or(&item.rel_path);
+                let fname = item.rel_path.rsplit('/').next().unwrap_or(&item.rel_path);
                 let has_ext = fname
                     .rsplit_once('.')
                     .is_some_and(|(_, ext)| format!(".{}", ext.to_ascii_lowercase()) == ext_filter);
@@ -778,12 +944,8 @@ pub fn apply_batch_op_to_item(
             set_item_enabled(item, false, saved_actions, preset);
         }
         FolderSyncBatchOp::RestorePreset => {
-            item.action = default_action_for(
-                item.status,
-                item.left.as_ref(),
-                item.right.as_ref(),
-                preset,
-            );
+            item.action =
+                default_action_for(item.status, item.left.as_ref(), item.right.as_ref(), preset);
             saved_actions.remove(&item.rel_path);
         }
     }

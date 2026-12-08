@@ -4,9 +4,13 @@ use crate::error::{LierError, Result};
 use crate::folder_sync::{
     ComparisonItem, ComparisonResult, FolderSyncProgress, FolderSyncReport, SyncPreset,
 };
-use crate::transport::TransferControl;
+#[cfg(windows)]
+use crate::fs_guard::is_internal_sync_artifact;
+#[cfg(windows)]
+use crate::transport::expand_paths_for_send;
+use crate::transport::{TransferControl, TransferProgress};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MtpDeviceInfo {
@@ -659,7 +663,7 @@ mod win_wpd {
 
             while let Some((dir_id, prefix)) = stack.pop() {
                 for child in self.list_children(&dir_id)? {
-                    if child.name.is_empty() || child.name.contains(".sync-conflict-") {
+                    if child.name.is_empty() || is_internal_sync_artifact(&child.name) {
                         continue;
                     }
                     let rel = if prefix.is_empty() {
@@ -964,6 +968,196 @@ mod win_wpd {
         });
         Ok(report)
     }
+
+    pub fn send_quick<F>(
+        device_id: &str,
+        mtp_subpath: &str,
+        paths: &[PathBuf],
+        control: &TransferControl,
+        mut on_progress: F,
+    ) -> Result<usize>
+    where
+        F: FnMut(TransferProgress),
+    {
+        if control.is_cancelled() {
+            return Err(LierError::Cancelled);
+        }
+        let items = expand_paths_for_send(paths)?;
+        if items.is_empty() {
+            return Ok(0);
+        }
+        let total_files = items.len();
+        let total_bytes: u64 = items.iter().map(|i| i.size).sum();
+
+        let handle = WpdHandle::open(device_id)?;
+        let segments = normalize_mtp_segments(mtp_subpath);
+        let root_obj_id = handle.resolve_dir(&segments, true)?.ok_or_else(|| {
+            LierError::Protocol(format!("MTP target folder not found: {mtp_subpath}"))
+        })?;
+        let (_, _, mut obj_ids) = handle.scan_tree(&root_obj_id, false)?;
+        let mut sent_bytes_all = 0u64;
+
+        for (idx, item) in items.iter().enumerate() {
+            if control.is_cancelled() {
+                return Err(LierError::Cancelled);
+            }
+            while control.is_paused() {
+                if control.is_cancelled() {
+                    return Err(LierError::Cancelled);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(80));
+            }
+            on_progress(TransferProgress {
+                file_index: idx + 1,
+                total_files,
+                file_sent_bytes: 0,
+                file_total_bytes: item.size,
+                total_sent_bytes: sent_bytes_all,
+                total_bytes,
+                rel_path: item.rel_path.clone(),
+            });
+            if let Some(existing_id) = obj_ids.remove(&item.rel_path) {
+                let _ = handle.delete_object(&existing_id);
+            }
+            let (parent_id, file_name) = handle.ensure_parent_dir(&root_obj_id, &item.rel_path)?;
+            handle.upload_from_file(&parent_id, &file_name, &item.abs_path, control)?;
+            sent_bytes_all += item.size;
+            on_progress(TransferProgress {
+                file_index: idx + 1,
+                total_files,
+                file_sent_bytes: item.size,
+                file_total_bytes: item.size,
+                total_sent_bytes: sent_bytes_all,
+                total_bytes,
+                rel_path: item.rel_path.clone(),
+            });
+        }
+
+        Ok(total_files)
+    }
+
+    pub fn pull_quick<F>(
+        device_id: &str,
+        mtp_subpath: &str,
+        receive_dir: &Path,
+        control: &TransferControl,
+        mut on_progress: F,
+    ) -> Result<Vec<(String, PathBuf, u64)>>
+    where
+        F: FnMut(TransferProgress),
+    {
+        if control.is_cancelled() {
+            return Err(LierError::Cancelled);
+        }
+        fs::create_dir_all(receive_dir)?;
+        let handle = WpdHandle::open(device_id)?;
+        let segments = normalize_mtp_segments(mtp_subpath);
+        let Some(root_obj_id) = handle.resolve_dir(&segments, false)? else {
+            return Ok(Vec::new());
+        };
+        let (_, files, obj_ids) = handle.scan_tree(&root_obj_id, false)?;
+        if files.is_empty() {
+            return Ok(Vec::new());
+        }
+        let total_files = files.len();
+        let total_bytes: u64 = files.values().map(|f| f.size).sum();
+        let mut done_bytes = 0u64;
+        let mut pulled = Vec::with_capacity(total_files);
+
+        for (idx, (rel, info)) in files.iter().enumerate() {
+            if control.is_cancelled() {
+                return Err(LierError::Cancelled);
+            }
+            while control.is_paused() {
+                if control.is_cancelled() {
+                    return Err(LierError::Cancelled);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(80));
+            }
+            let Some(obj_id) = obj_ids.get(rel) else {
+                continue;
+            };
+            on_progress(TransferProgress {
+                file_index: idx + 1,
+                total_files,
+                file_sent_bytes: 0,
+                file_total_bytes: info.size,
+                total_sent_bytes: done_bytes,
+                total_bytes,
+                rel_path: rel.clone(),
+            });
+            let candidate = safe_join_rel(receive_dir, rel)?;
+            let dest = unique_mtp_dest(&candidate);
+            handle.download_to_file(obj_id, &dest, control)?;
+            done_bytes += info.size;
+            on_progress(TransferProgress {
+                file_index: idx + 1,
+                total_files,
+                file_sent_bytes: info.size,
+                file_total_bytes: info.size,
+                total_sent_bytes: done_bytes,
+                total_bytes,
+                rel_path: rel.clone(),
+            });
+            pulled.push((rel.clone(), dest, info.size));
+        }
+
+        Ok(pulled)
+    }
+
+    pub fn archive_files(
+        local_dir: &Path,
+        device_id: &str,
+        mtp_subpath: &str,
+        rel_paths: &[String],
+        archive_stamp: &str,
+    ) -> Result<usize> {
+        if rel_paths.is_empty() {
+            return Ok(0);
+        }
+        let handle = WpdHandle::open(device_id)?;
+        let segments = normalize_mtp_segments(mtp_subpath);
+        let Some(root_obj_id) = handle.resolve_dir(&segments, false)? else {
+            return Ok(0);
+        };
+        let (_, _, obj_ids) = handle.scan_tree(&root_obj_id, false)?;
+        let archive_root = local_dir.join(".liersync-archive").join(archive_stamp);
+        let ctrl = TransferControl::new();
+        let mut archived = 0usize;
+        for rel in rel_paths {
+            if let Some(obj_id) = obj_ids.get(rel)
+                && let Ok(dest) = safe_join_rel(&archive_root, rel)
+                && handle.download_to_file(obj_id, &dest, &ctrl).is_ok()
+                && handle.delete_object(obj_id).is_ok()
+            {
+                archived += 1;
+            }
+        }
+        Ok(archived)
+    }
+
+    fn unique_mtp_dest(candidate: &Path) -> PathBuf {
+        if !candidate.exists() {
+            return candidate.to_path_buf();
+        }
+        let parent = candidate.parent().unwrap_or_else(|| Path::new("."));
+        let stem = candidate
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("file");
+        let ext = candidate.extension().and_then(|e| e.to_str());
+        for i in 1..10_000 {
+            let name = match ext {
+                Some(e) => format!("{stem} ({i}).{e}"),
+                None => format!("{stem} ({i})"),
+            };
+            let next = parent.join(name);
+            if !next.exists() {
+                return next;
+            }
+        }
+        parent.join(format!("{}_{stem}", uuid::Uuid::new_v4()))
+    }
 }
 
 /// Enumerate connected MTP/WPD devices (phones, tablets, media players) over USB.
@@ -1034,6 +1228,75 @@ where
         );
         Err(LierError::Protocol(
             "USB MTP folder sync is currently supported on Windows hosts only".into(),
+        ))
+    }
+}
+
+/// Send queued files/folders directly to a connected USB MTP device.
+pub fn send_quick_mtp_controlled<F>(
+    device_id: &str,
+    mtp_subpath: &str,
+    paths: &[PathBuf],
+    control: &TransferControl,
+    on_progress: F,
+) -> Result<usize>
+where
+    F: FnMut(TransferProgress),
+{
+    #[cfg(windows)]
+    {
+        win_wpd::send_quick(device_id, mtp_subpath, paths, control, on_progress)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (device_id, mtp_subpath, paths, control, on_progress);
+        Err(LierError::Protocol(
+            "USB MTP transfer is currently supported on Windows hosts only".into(),
+        ))
+    }
+}
+
+/// Download files from a USB MTP device folder into `receive_dir`.
+pub fn pull_quick_mtp_controlled<F>(
+    device_id: &str,
+    mtp_subpath: &str,
+    receive_dir: &Path,
+    control: &TransferControl,
+    on_progress: F,
+) -> Result<Vec<(String, PathBuf, u64)>>
+where
+    F: FnMut(TransferProgress),
+{
+    #[cfg(windows)]
+    {
+        win_wpd::pull_quick(device_id, mtp_subpath, receive_dir, control, on_progress)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (device_id, mtp_subpath, receive_dir, control, on_progress);
+        Err(LierError::Protocol(
+            "USB MTP transfer is currently supported on Windows hosts only".into(),
+        ))
+    }
+}
+
+/// Archive extra MTP files into `<local_dir>/.liersync-archive/<stamp>/` before removing them from the device.
+pub fn archive_mtp_files(
+    local_dir: &Path,
+    device_id: &str,
+    mtp_subpath: &str,
+    rel_paths: &[String],
+    archive_stamp: &str,
+) -> Result<usize> {
+    #[cfg(windows)]
+    {
+        win_wpd::archive_files(local_dir, device_id, mtp_subpath, rel_paths, archive_stamp)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (local_dir, device_id, mtp_subpath, rel_paths, archive_stamp);
+        Err(LierError::Protocol(
+            "USB MTP transfer is currently supported on Windows hosts only".into(),
         ))
     }
 }

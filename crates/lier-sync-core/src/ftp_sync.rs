@@ -11,14 +11,14 @@ use crate::fs_guard::{
     promote_part_file, temp_part_path, tune_tcp_stream,
 };
 use crate::merkle::{create_conflict_copy, hash_bytes, hash_file};
-use crate::transport::TransferControl;
+use crate::transport::{TransferControl, TransferProgress, expand_paths_for_send};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -330,9 +330,7 @@ impl FtpSession {
 
         let mut data = self.open_data_stream().await?;
         let mut resumed = false;
-        if can_resume
-            && let Ok((350, _)) = self.command(&format!("REST {existing_len}")).await
-        {
+        if can_resume && let Ok((350, _)) = self.command(&format!("REST {existing_len}")).await {
             resumed = true;
         }
         let (code, msg) = self.command(&format!("RETR {remote_file}")).await?;
@@ -552,10 +550,7 @@ async fn scan_ftp_recursive(
         };
 
         for entry in entries {
-            if entry.name == "."
-                || entry.name == ".."
-                || is_internal_sync_artifact(&entry.name)
-            {
+            if entry.name == "." || entry.name == ".." || is_internal_sync_artifact(&entry.name) {
                 continue;
             }
             let rel = if rel_prefix.is_empty() {
@@ -854,7 +849,8 @@ where
                             }
                             SyncAction::CopyRightToLeft => {
                                 let local_path = safe_join_rel(&lroot, &item.rel_path)?;
-                                let expected_remote = item.right.as_ref().map(|f| (f.size, f.mtime));
+                                let expected_remote =
+                                    item.right.as_ref().map(|f| (f.size, f.mtime));
                                 wsess
                                     .download_to_file(
                                         &remote_file,
@@ -886,7 +882,8 @@ where
                                         )
                                         .await?;
                                 }
-                                let expected_remote = item.right.as_ref().map(|f| (f.size, f.mtime));
+                                let expected_remote =
+                                    item.right.as_ref().map(|f| (f.size, f.mtime));
                                 wsess
                                     .download_to_file(
                                         &remote_file,
@@ -959,6 +956,180 @@ where
         total_bytes,
     });
     Ok(report)
+}
+
+/// Upload queued files and folders to an FTP target directory with pause/cancel and progress telemetry.
+pub async fn send_quick_ftp_controlled<F>(
+    ftp: &FtpTargetConfig,
+    paths: &[PathBuf],
+    control: &TransferControl,
+    mut on_progress: F,
+) -> Result<usize>
+where
+    F: FnMut(TransferProgress),
+{
+    control.check_or_wait().await?;
+    let items = expand_paths_for_send(paths)?;
+    if items.is_empty() {
+        return Ok(0);
+    }
+    let total_files = items.len();
+    let total_bytes: u64 = items.iter().map(|i| i.size).sum();
+
+    let mut sess = FtpSession::connect(ftp).await?;
+    let mut dir_cache = HashSet::new();
+    sess.ensure_remote_dir(&normalize_ftp_root(&ftp.remote_dir), &mut dir_cache)
+        .await?;
+
+    let mut sent_bytes_all = 0u64;
+    let res: Result<usize> = async {
+        for (idx, item) in items.iter().enumerate() {
+            control.check_or_wait().await?;
+            on_progress(TransferProgress {
+                file_index: idx + 1,
+                total_files,
+                file_sent_bytes: 0,
+                file_total_bytes: item.size,
+                total_sent_bytes: sent_bytes_all,
+                total_bytes,
+                rel_path: item.rel_path.clone(),
+            });
+            let remote_file = join_ftp_path(&ftp.remote_dir, &item.rel_path);
+            sess.upload_from_file(&remote_file, &item.abs_path, &mut dir_cache, control)
+                .await?;
+            sent_bytes_all += item.size;
+            on_progress(TransferProgress {
+                file_index: idx + 1,
+                total_files,
+                file_sent_bytes: item.size,
+                file_total_bytes: item.size,
+                total_sent_bytes: sent_bytes_all,
+                total_bytes,
+                rel_path: item.rel_path.clone(),
+            });
+        }
+        Ok(total_files)
+    }
+    .await;
+
+    sess.quit().await;
+    res
+}
+
+/// Download all files from an FTP directory into `receive_dir` with progress and resume support.
+pub async fn pull_quick_ftp_controlled<F>(
+    ftp: &FtpTargetConfig,
+    receive_dir: &Path,
+    control: &TransferControl,
+    mut on_progress: F,
+) -> Result<Vec<(String, PathBuf, u64)>>
+where
+    F: FnMut(TransferProgress),
+{
+    control.check_or_wait().await?;
+    fs::create_dir_all(receive_dir)?;
+    let mut sess = FtpSession::connect(ftp).await?;
+    let scan_res = scan_ftp_recursive(&mut sess, &ftp.remote_dir, false).await;
+    let Ok((_, files)) = scan_res else {
+        sess.quit().await;
+        return scan_res.map(|_| unreachable!());
+    };
+    if files.is_empty() {
+        sess.quit().await;
+        return Ok(Vec::new());
+    }
+
+    let total_files = files.len();
+    let total_bytes: u64 = files.values().map(|f| f.size).sum();
+    let mut done_bytes = 0u64;
+    let mut pulled = Vec::with_capacity(total_files);
+
+    let res: Result<Vec<(String, PathBuf, u64)>> = async {
+        for (idx, (rel, info)) in files.iter().enumerate() {
+            control.check_or_wait().await?;
+            on_progress(TransferProgress {
+                file_index: idx + 1,
+                total_files,
+                file_sent_bytes: 0,
+                file_total_bytes: info.size,
+                total_sent_bytes: done_bytes,
+                total_bytes,
+                rel_path: rel.clone(),
+            });
+            let remote_file = join_ftp_path(&ftp.remote_dir, rel);
+            let candidate = safe_join_rel(receive_dir, rel)?;
+            let dest = unique_quick_dest(&candidate);
+            sess.download_to_file(&remote_file, &dest, Some((info.size, info.mtime)), control)
+                .await?;
+            done_bytes += info.size;
+            on_progress(TransferProgress {
+                file_index: idx + 1,
+                total_files,
+                file_sent_bytes: info.size,
+                file_total_bytes: info.size,
+                total_sent_bytes: done_bytes,
+                total_bytes,
+                rel_path: rel.clone(),
+            });
+            pulled.push((rel.clone(), dest, info.size));
+        }
+        Ok(pulled)
+    }
+    .await;
+
+    sess.quit().await;
+    res
+}
+
+/// Move extra/old files on an FTP server into `.liersync-archive/<stamp>/` instead of deleting them.
+pub async fn archive_ftp_files(
+    ftp: &FtpTargetConfig,
+    rel_paths: &[String],
+    archive_stamp: &str,
+) -> Result<usize> {
+    if rel_paths.is_empty() {
+        return Ok(0);
+    }
+    let mut sess = FtpSession::connect(ftp).await?;
+    let mut dir_cache = HashSet::new();
+    let mut moved = 0usize;
+    for rel in rel_paths {
+        let from_file = join_ftp_path(&ftp.remote_dir, rel);
+        let archive_rel = format!(".liersync-archive/{archive_stamp}/{rel}");
+        let to_file = join_ftp_path(&ftp.remote_dir, &archive_rel);
+        if sess
+            .rename_remote_file(&from_file, &to_file, &mut dir_cache)
+            .await
+            .unwrap_or(false)
+        {
+            moved += 1;
+        }
+    }
+    sess.quit().await;
+    Ok(moved)
+}
+
+fn unique_quick_dest(candidate: &Path) -> PathBuf {
+    if !candidate.exists() {
+        return candidate.to_path_buf();
+    }
+    let parent = candidate.parent().unwrap_or_else(|| Path::new("."));
+    let stem = candidate
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file");
+    let ext = candidate.extension().and_then(|e| e.to_str());
+    for i in 1..10_000 {
+        let name = match ext {
+            Some(e) => format!("{stem} ({i}).{e}"),
+            None => format!("{stem} ({i})"),
+        };
+        let next = parent.join(name);
+        if !next.exists() {
+            return next;
+        }
+    }
+    parent.join(format!("{}_{stem}", uuid::Uuid::new_v4()))
 }
 
 fn parse_epsv_port(reply: &str) -> Option<u16> {
@@ -1322,6 +1493,33 @@ mod tests {
             b"from-ftp-server"
         );
         assert!(!ftp_root.join("remove_me.txt").exists());
+
+        // Quick Send upload + Quick Pull download over FTP
+        let q_src = base.join("quick_up.txt");
+        let q_rx = base.join("quick_rx");
+        fs::write(&q_src, b"quick-ftp-payload").unwrap();
+        let up_cfg = FtpTargetConfig {
+            remote_dir: "/Quick".into(),
+            ..cfg.clone()
+        };
+        let uploaded =
+            send_quick_ftp_controlled(&up_cfg, &[q_src], &TransferControl::new(), |_| {})
+                .await
+                .unwrap();
+        assert_eq!(uploaded, 1);
+        assert_eq!(
+            fs::read(ftp_root.join("Quick/quick_up.txt")).unwrap(),
+            b"quick-ftp-payload"
+        );
+
+        let pulled = pull_quick_ftp_controlled(&up_cfg, &q_rx, &TransferControl::new(), |_| {})
+            .await
+            .unwrap();
+        assert_eq!(pulled.len(), 1);
+        assert_eq!(
+            fs::read(q_rx.join("quick_up.txt")).unwrap(),
+            b"quick-ftp-payload"
+        );
 
         server_task.abort();
         let _ = fs::remove_dir_all(&base);

@@ -9,6 +9,7 @@ pub mod overlays;
 pub mod quick_send;
 pub mod settings;
 pub mod sync_folders;
+pub mod target_picker;
 
 use crate::assets::icon;
 use crate::state::{ActiveTab, Message};

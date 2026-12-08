@@ -52,16 +52,37 @@ pub fn incoming_approval_modal<'a>(
     let l = app.language;
     let tid = offer.transfer_id.clone();
     let tid_reject = offer.transfer_id.clone();
+    let peer_accept_all = offer.from_peer.clone();
+    let peer_reject_all = offer.from_peer.clone();
     let display_name = offer
         .rel_path
         .as_deref()
         .unwrap_or(offer.file_name.as_str());
+    let trust_badge = if offer.peer_trusted {
+        tr(l, "✓ Доверенное устройство", "✓ Trusted device")
+    } else {
+        tr(
+            l,
+            "⚠ Неизвестный отправитель (не в доверенных)",
+            "⚠ Unknown sender (not in trusted list)",
+        )
+    };
+    let trust_color = if offer.peer_trusted {
+        p.accent_teal
+    } else {
+        p.warning
+    };
 
     let dialog = container(
         column![
             row![
                 icon(ICON_FILE, 20.0),
-                text(tr(l, "Входящий файл", "Incoming file")).size(17),
+                text(format!(
+                    "{} ({})",
+                    tr(l, "Запрос на приём файла", "Incoming File Request"),
+                    offer.medium
+                ))
+                .size(17),
             ]
             .spacing(8)
             .align_y(Alignment::Center),
@@ -72,6 +93,7 @@ pub fn incoming_approval_modal<'a>(
             ))
             .size(13)
             .color(p.accent_teal),
+            text(trust_badge).size(12).color(trust_color),
             text(format!(
                 "{display_name} ({})",
                 format_bytes(offer.file_size, l)
@@ -89,12 +111,99 @@ pub fn incoming_approval_modal<'a>(
                 text("").size(1)
             },
             row![
-                Space::new().width(Fill),
-                button(text(tr(l, "Отклонить", "Reject")).size(13))
-                    .on_press(Message::RespondIncomingTransfer(tid_reject, false))
+                button(text(tr(l, "Отклонить все", "Reject all")).size(12))
+                    .on_press(Message::RespondIncomingTransferAll(peer_reject_all, false))
                     .style(crimson_btn_style),
-                button(text(tr(l, "Принять", "Accept")).size(13))
+                button(text(tr(l, "Отклонить", "Reject")).size(12))
+                    .on_press(Message::RespondIncomingTransfer(tid_reject, false))
+                    .style(secondary_btn_style),
+                Space::new().width(Fill),
+                button(text(tr(l, "Принять", "Accept")).size(12))
                     .on_press(Message::RespondIncomingTransfer(tid, true))
+                    .style(secondary_btn_style),
+                button(text(tr(l, "Принять все", "Accept all")).size(12))
+                    .on_press(Message::RespondIncomingTransferAll(peer_accept_all, true))
+                    .style(teal_btn_style),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(10),
+    )
+    .padding(20)
+    .width(500)
+    .style(surface_card_style);
+
+    Some(
+        container(dialog)
+            .width(Fill)
+            .height(Fill)
+            .center_x(Fill)
+            .center_y(Fill)
+            .style(modal_backdrop_style)
+            .into(),
+    )
+}
+
+pub fn outgoing_confirm_modal<'a>(
+    app: &'a LierSyncApp,
+    p: LierPalette,
+) -> Option<Element<'a, Message>> {
+    if !app.outgoing_confirm_modal {
+        return None;
+    }
+    let l = app.language;
+    let total_bytes: u64 = app
+        .send_queue
+        .iter()
+        .filter_map(|path| {
+            std::fs::metadata(path)
+                .ok()
+                .filter(|m| m.is_file())
+                .map(|m| m.len())
+        })
+        .sum();
+    let size_note = if total_bytes > 0 {
+        format!(" ({})", format_bytes(total_bytes, l))
+    } else {
+        String::new()
+    };
+
+    let dialog = container(
+        column![
+            row![
+                icon(ICON_SEND, 20.0),
+                text(tr(l, "Подтвердите отправку", "Confirm Outgoing Transfer")).size(17),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            text(format!(
+                "{}: {}{size_note}",
+                tr(l, "Элементов в очереди", "Queued items"),
+                app.send_queue.len(),
+            ))
+            .size(13),
+            text(format!(
+                "{}: {}",
+                tr(l, "Получатель", "Target"),
+                app.active_recipient_label()
+            ))
+            .size(13)
+            .color(p.accent_teal),
+            text(tr(
+                l,
+                "Нажмите «Отправить» для начала передачи. Эту проверку можно отключить переключателем «Подтверждать перед отправкой».",
+                "Click Send to start transferring. You can toggle this prompt via 'Confirm before sending'.",
+            ))
+            .size(11)
+            .color(p.text_muted),
+            row![
+                Space::new().width(Fill),
+                button(text(tr(l, "Отмена", "Cancel")).size(13))
+                    .on_press(Message::ConfirmOutgoingSend(false))
+                    .style(secondary_btn_style),
+                button(text(tr(l, "Отправить", "Send now")).size(13))
+                    .on_press(Message::ConfirmOutgoingSend(true))
                     .style(teal_btn_style),
             ]
             .spacing(10)
@@ -103,7 +212,7 @@ pub fn incoming_approval_modal<'a>(
         .spacing(10),
     )
     .padding(20)
-    .width(440)
+    .width(460)
     .style(surface_card_style);
 
     Some(

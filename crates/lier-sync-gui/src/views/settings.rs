@@ -1,7 +1,10 @@
 // LierSync — Copyright (C) 2026 LaRevole (LaRCorp) — GPL-3.0-only
 
 use crate::assets::{ICON_COPY, ICON_FOLDER, ICON_TRASH, icon};
-use crate::i18n::{PolicyChoice, ThemeChoice, policy_choices, theme_choices, tr};
+use crate::i18n::{
+    IncomingPolicyChoice, PolicyChoice, ThemeChoice, incoming_policy_choices, policy_choices,
+    theme_choices, tr,
+};
 use crate::state::{LierSyncApp, Message};
 use crate::theme::{
     LierPalette, crimson_btn_style, secondary_btn_style, surface_card_style, teal_btn_style,
@@ -16,6 +19,7 @@ pub fn view<'a>(app: &'a LierSyncApp, p: LierPalette) -> Element<'a, Message> {
     let l = app.language;
     let policy_opts = policy_choices(l);
     let theme_opts = theme_choices(l);
+    let incoming_opts = incoming_policy_choices(l);
 
     let lang_card = container(
         column![
@@ -74,13 +78,26 @@ pub fn view<'a>(app: &'a LierSyncApp, p: LierPalette) -> Element<'a, Message> {
                     "Minimize to system tray when closing the window",
                 ))
                 .on_toggle(Message::ToggleMinimizeToTray),
-            checkbox(app.confirm_incoming_files)
+            row![
+                text(tr(l, "Приём входящих файлов:", "Incoming files consent:",))
+                    .size(13)
+                    .color(p.text_muted),
+                pick_list(
+                    incoming_opts,
+                    Some(IncomingPolicyChoice(app.incoming_policy, l)),
+                    |c| Message::SelectIncomingPolicy(c.0),
+                )
+                .width(230),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+            checkbox(app.confirm_outgoing_send)
                 .label(tr(
                     l,
-                    "Спрашивать подтверждение перед приёмом входящих файлов",
-                    "Ask for confirmation before accepting incoming files",
+                    "Спрашивать подтверждение перед отправкой файлов (Quick Send)",
+                    "Ask for confirmation before sending files (Quick Send)",
                 ))
-                .on_toggle(Message::ToggleConfirmIncoming),
+                .on_toggle(Message::ToggleConfirmOutgoing),
             checkbox(app.notify_on_receive)
                 .label(tr(
                     l,

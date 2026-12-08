@@ -27,32 +27,36 @@ use iced::{
 };
 use lier_sync_core::{
     AppConfig, ClipboardGuard, ConflictResolutionPolicy, CoreEvent, DEFAULT_P2P_PORT,
-    DeviceIdentity, DiscoveryService, EcosystemBridgeContext, EcosystemBridgeEvent,
-    IGNORE_FILE_NAME, IgnoreRules, LIERSYNC_BRIDGE_PORT, RemoteClipboardPayload, SecurityManager,
-    SecurityPolicy, ServerOptions, SharedFolderConfig, SharedFolderRegistry, SyncCheckpoint,
-    SyncDirection, SyncPreset, SyncResumeTarget, TransferControl, TransferDirection,
-    TransferRecord, FtpServerEvent, apply_preset, build_pairing_uri, compare_folder_with_peer,
-    compare_folders_ftp, compare_folders_local_smart, compare_folders_mtp, compare_folders_remote,
-    detect_local_ipv4s, execute_sync_resumable, fetch_clipboard_payload_from_peer,
-    generate_qr_png, get_clipboard_image_png, get_clipboard_text, list_mtp_devices,
-    list_paired_bluetooth_devices, pair_with_peer, ping_peer, probe_channels_for_lang,
-    probe_ecosystem_apps, select_active_medium, send_bluetooth_clipboard_image,
-    send_bluetooth_clipboard_text, send_bluetooth_quick_batch, send_clipboard_image_png,
-    send_clipboard_text, send_quick_batch_controlled, set_clipboard_image_png, set_clipboard_text,
-    spawn_folder_watcher, start_bluetooth_server, start_ecosystem_bridge,
-    start_ftp_server_with_events, start_p2p_server_with_options, sync_folder_with_policy,
+    DeviceIdentity, DiscoveryService, EcosystemBridgeContext, EcosystemBridgeEvent, FtpServerEvent,
+    IGNORE_FILE_NAME, IgnoreRules, IncomingTransferPolicy, LIERSYNC_BRIDGE_PORT, LegacyFilePolicy,
+    RemoteClipboardPayload, SecurityManager, SecurityPolicy, ServerOptions, SharedFolderConfig,
+    SharedFolderRegistry, SyncCheckpoint, SyncDirection, SyncEndpoint, SyncPreset,
+    SyncResumeTarget, TransferControl, TransferDirection, TransferRecord, apply_preset,
+    build_pairing_uri, compare_folders_ftp, compare_folders_local_smart, compare_folders_mtp,
+    compare_folders_remote, compare_shared_folder_endpoint, detect_local_ipv4s,
+    execute_sync_resumable, fetch_clipboard_payload_from_peer, generate_qr_png,
+    get_clipboard_image_png, get_clipboard_text, list_mtp_devices, list_paired_bluetooth_devices,
+    pair_with_peer, ping_peer, probe_channels_for_lang, probe_ecosystem_apps,
+    pull_quick_ftp_controlled, pull_quick_local_controlled, pull_quick_mtp_controlled,
+    select_active_medium, send_bluetooth_clipboard_image, send_bluetooth_clipboard_text,
+    send_bluetooth_quick_batch_controlled, send_clipboard_image_png, send_clipboard_text,
+    send_quick_batch_controlled, send_quick_ftp_controlled, send_quick_local_controlled,
+    send_quick_mtp_controlled, set_clipboard_image_png, set_clipboard_text, spawn_folder_watcher,
+    start_bluetooth_server_with_options, start_ecosystem_bridge, start_ftp_server_with_events,
+    start_p2p_server_with_options, sync_shared_folder_endpoint,
     try_forward_paths_to_running_instance,
 };
 use state::{
-    ActiveTab, FolderSyncBatchOp, FolderSyncFilter, FolderSyncTargetMode, LierSyncApp,
-    LocalClipboardPreview, Message, PendingIncomingOffer, ReceiverHandle, SharedFolderItem,
-    ToastItem, ToastKind, UiUpdate, apply_batch_op_to_item, cycle_sync_action,
-    filtered_folder_sync_items, item_matches_category, resolve_conflict_action, set_item_enabled,
+    ActiveTab, EndpointDraft, FolderSyncFilter, FolderSyncTargetMode, LierSyncApp,
+    LocalClipboardPreview, Message, PendingIncomingOffer, QuickSendTargetMode, ReceiverHandle,
+    SharedFolderItem, SyncFolderTargetMode, TargetContext, ToastItem, ToastKind, UiUpdate,
+    apply_batch_op_to_item, cycle_sync_action, filtered_folder_sync_items, item_matches_category,
+    resolve_conflict_action, set_item_enabled,
 };
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use system::{
@@ -91,9 +95,13 @@ impl LierSyncApp {
         let (core_tx, core_rx) = mpsc::channel::<CoreEvent>(128);
         let (ui_tx, ui_rx) = mpsc::channel::<UiUpdate>(128);
 
-        let confirm_incoming_flag = Arc::new(AtomicBool::new(saved_cfg.confirm_incoming_files));
+        let incoming_policy = saved_cfg.incoming_policy;
+        let confirm_incoming_bool = incoming_policy != IncomingTransferPolicy::AutoAccept;
+        let confirm_incoming_flag = Arc::new(AtomicBool::new(confirm_incoming_bool));
+        let incoming_policy_atomic = Arc::new(AtomicU8::new(incoming_policy.as_u8()));
         let server_options = ServerOptions {
             confirm_incoming_files: Arc::clone(&confirm_incoming_flag),
+            incoming_policy: Arc::clone(&incoming_policy_atomic),
         };
 
         let discovery = DiscoveryService::new();
@@ -123,7 +131,7 @@ impl LierSyncApp {
                         clipboard_guard.clone(),
                         discovery.clone(),
                         security.clone(),
-                        server_options,
+                        server_options.clone(),
                         core_tx.clone(),
                     )
                     .await
@@ -143,11 +151,12 @@ impl LierSyncApp {
             let _guard = rt.enter();
             let _ = discovery.start(identity.clone(), bound_port);
         }
-        let _ = start_bluetooth_server(
+        let _ = start_bluetooth_server_with_options(
             identity.clone(),
             receive_dir.clone(),
             clipboard_guard.clone(),
             security.clone(),
+            server_options,
             core_tx.clone(),
         );
         let bt_devices = list_paired_bluetooth_devices();
@@ -361,17 +370,28 @@ impl LierSyncApp {
             transfer_speed_bps: 0.0,
             transfer_eta_secs: None,
             active_transfer_control: None,
-            confirm_incoming_files: saved_cfg.confirm_incoming_files,
+            confirm_incoming_files: confirm_incoming_bool,
             confirm_incoming_flag,
+            incoming_policy,
+            incoming_policy_atomic,
+            confirm_outgoing_send: saved_cfg.confirm_outgoing_send,
+            outgoing_confirm_modal: false,
             pending_incoming: Vec::new(),
+            batch_peer_decisions: HashMap::new(),
+            qs_target_mode: QuickSendTargetMode::Peer,
+            qs_draft: EndpointDraft::with_default_addr(default_manual.clone()),
             minimize_to_tray_on_close: saved_cfg.minimize_to_tray_on_close,
             notify_on_receive: saved_cfg.notify_on_receive,
             autostart: saved_cfg.autostart,
             sendto_installed: is_windows_sendto_installed(),
             shared_folders: Vec::new(),
             new_folder_id: "default".to_string(),
-            new_folder_remote: default_manual,
+            new_folder_remote: default_manual.clone(),
             new_folder_direction: SyncDirection::Bidirectional,
+            new_folder_target_mode: SyncFolderTargetMode::Peer,
+            new_folder_draft: EndpointDraft::with_default_addr(default_manual),
+            new_folder_legacy_policy: LegacyFilePolicy::Keep,
+            new_folder_conflict_policy: ConflictResolutionPolicy::KeepBothCopy,
             folder_registry,
             folder_sync_left: String::new(),
             folder_sync_target_mode: FolderSyncTargetMode::Local,
@@ -441,8 +461,18 @@ impl LierSyncApp {
         };
 
         for f in saved_cfg.shared_folders {
+            let target = f.effective_target();
             let dir = PathBuf::from(&f.path);
-            app.mount_shared_folder(f.id, dir, f.remote_addr, f.auto_sync, f.direction, false);
+            app.mount_shared_folder(
+                f.id,
+                dir,
+                target,
+                f.auto_sync,
+                f.direction,
+                f.conflict_policy,
+                f.legacy_policy,
+                false,
+            );
         }
         app.sync_clipboard_targets();
         app.refresh_clipboard_preview();
@@ -455,7 +485,7 @@ impl LierSyncApp {
     }
 
     fn title(&self, _window: window::Id) -> String {
-        format!("LierSync v1.4 — {}", self.local_addr_label)
+        format!("LierSync v1.5 — {}", self.local_addr_label)
     }
 
     fn theme(&self, _window: window::Id) -> Theme {
@@ -488,24 +518,103 @@ impl LierSyncApp {
     }
 
     pub fn target_addr(&self) -> Option<SocketAddr> {
-        if let Some(idx) = self.selected_peer_idx {
+        if let Some(idx) = self.qs_draft.peer_idx.or(self.selected_peer_idx) {
             if let Some(peer) = self.peers.get(idx) {
                 return Some(peer.addr);
             }
+        }
+        let qs = self.qs_draft.peer_addr.trim();
+        if !qs.is_empty()
+            && let Ok(addr) = qs.parse::<SocketAddr>()
+        {
+            return Some(addr);
         }
         self.manual_addr.trim().parse::<SocketAddr>().ok()
     }
 
     pub fn active_recipient_label(&self) -> String {
-        if let Some(idx) = self.selected_peer_idx {
-            if let Some(peer) = self.peers.get(idx) {
-                return format!("{} ({})", peer.device_name, peer.addr);
+        let l = self.language;
+        match self.qs_target_mode {
+            QuickSendTargetMode::Peer => {
+                if let Some(idx) = self.qs_draft.peer_idx.or(self.selected_peer_idx)
+                    && let Some(peer) = self.peers.get(idx)
+                {
+                    return format!("{} ({})", peer.device_name, peer.addr);
+                }
+                if let Some(addr) = self.target_addr() {
+                    format!("{}: {addr}", tr(l, "Вручную", "Manual"))
+                } else {
+                    tr(l, "Не выбран", "Not selected").to_string()
+                }
+            }
+            QuickSendTargetMode::Bluetooth => {
+                if self.selected_bt_mac.trim().is_empty() {
+                    tr(l, "BT не выбран", "No BT device").to_string()
+                } else {
+                    let name = self
+                        .bt_devices
+                        .iter()
+                        .find(|d| d.mac == self.selected_bt_mac)
+                        .map(|d| d.name.as_str())
+                        .unwrap_or("Bluetooth");
+                    format!("Bluetooth: {name} ({})", self.selected_bt_mac)
+                }
+            }
+            QuickSendTargetMode::Ftp => match self.qs_draft.build_ftp_config() {
+                Ok(cfg) => format!("ftp://{}:{}{}", cfg.host, cfg.port, cfg.remote_dir),
+                Err(()) => tr(l, "FTP не настроен", "FTP incomplete").to_string(),
+            },
+            QuickSendTargetMode::Mtp => {
+                if let Some(dev) = self
+                    .qs_draft
+                    .mtp_selected_idx
+                    .and_then(|i| self.folder_sync_mtp_devices.get(i))
+                {
+                    let sub = self.qs_draft.mtp_path.trim();
+                    if sub.is_empty() {
+                        format!("USB MTP: {}", dev.display_label())
+                    } else {
+                        format!("USB MTP: {} / {sub}", dev.display_label())
+                    }
+                } else {
+                    tr(l, "MTP не выбран", "No MTP device").to_string()
+                }
+            }
+            QuickSendTargetMode::Local => {
+                let p = self.qs_draft.local_path.trim();
+                if p.is_empty() {
+                    tr(l, "Папка не выбрана", "No folder").to_string()
+                } else {
+                    format!("{}: {p}", tr(l, "Локально", "Local"))
+                }
             }
         }
-        if let Ok(addr) = self.manual_addr.trim().parse::<SocketAddr>() {
-            format!("{}: {addr}", tr(self.language, "Вручную", "Manual"))
-        } else {
-            tr(self.language, "Не выбран", "Not selected").to_string()
+    }
+
+    pub fn quick_send_ready(&self) -> bool {
+        match self.qs_target_mode {
+            QuickSendTargetMode::Peer => self.target_addr().is_some(),
+            QuickSendTargetMode::Bluetooth => !self.selected_bt_mac.trim().is_empty(),
+            QuickSendTargetMode::Ftp => self.qs_draft.build_ftp_config().is_ok(),
+            QuickSendTargetMode::Mtp => self
+                .qs_draft
+                .mtp_selected_idx
+                .and_then(|i| self.folder_sync_mtp_devices.get(i))
+                .is_some(),
+            QuickSendTargetMode::Local => !self.qs_draft.local_path.trim().is_empty(),
+        }
+    }
+
+    pub fn quick_send_pull_ready(&self) -> bool {
+        match self.qs_target_mode {
+            QuickSendTargetMode::Ftp => self.qs_draft.build_ftp_config().is_ok(),
+            QuickSendTargetMode::Mtp => self
+                .qs_draft
+                .mtp_selected_idx
+                .and_then(|i| self.folder_sync_mtp_devices.get(i))
+                .is_some(),
+            QuickSendTargetMode::Local => !self.qs_draft.local_path.trim().is_empty(),
+            QuickSendTargetMode::Peer | QuickSendTargetMode::Bluetooth => false,
         }
     }
 
@@ -581,8 +690,11 @@ impl LierSyncApp {
                     id: f.id.clone(),
                     path: f.path.display().to_string(),
                     remote_addr: f.remote_addr.clone(),
+                    target: Some(f.target.clone()),
                     auto_sync: f.auto_sync.load(Ordering::Relaxed),
                     direction: f.direction,
+                    legacy_policy: f.legacy_policy,
+                    conflict_policy: f.conflict_policy,
                 })
                 .collect(),
             transfer_history: self.transfer_history.iter().take(60).cloned().collect(),
@@ -594,19 +706,24 @@ impl LierSyncApp {
             trusted_peers: sec.trusted_peers,
             minimize_to_tray_on_close: self.minimize_to_tray_on_close,
             confirm_incoming_files: self.confirm_incoming_files,
+            incoming_policy: self.incoming_policy,
+            confirm_outgoing_send: self.confirm_outgoing_send,
             notify_on_receive: self.notify_on_receive,
             autostart: self.autostart,
         };
         let _ = cfg.save_to(&AppConfig::default_path());
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn mount_shared_folder(
         &mut self,
         id: String,
         dir: PathBuf,
-        remote_addr: String,
+        target: SyncEndpoint,
         auto_enabled: bool,
         direction: SyncDirection,
+        conflict_policy: ConflictResolutionPolicy,
+        legacy_policy: LegacyFilePolicy,
         persist: bool,
     ) {
         let reg = self.folder_registry.clone();
@@ -618,59 +735,180 @@ impl LierSyncApp {
 
         let auto_flag = Arc::new(AtomicBool::new(auto_enabled));
         let dir_flag = Arc::new(std::sync::Mutex::new(direction));
+        let conflict_flag = Arc::new(AtomicU8::new(conflict_policy_to_u8(conflict_policy)));
+        let legacy_flag = Arc::new(AtomicU8::new(legacy_policy_to_u8(legacy_policy)));
+        let sync_lock = Arc::new(tokio::sync::Mutex::new(()));
+
         let (watch_tx, mut watch_rx) = mpsc::channel(16);
         {
             let _guard = self.rt.enter();
             spawn_folder_watcher(id.clone(), dir.clone(), Duration::from_secs(3), watch_tx);
         }
 
+        let remote_addr_compat = match &target {
+            SyncEndpoint::Peer { addr, .. } => addr.clone(),
+            _ => String::new(),
+        };
+
+        // 1. Local watcher reaction task
         let ui_tx = self.ui_tx.clone();
         let auto_clone = Arc::clone(&auto_flag);
         let dir_flag_clone = Arc::clone(&dir_flag);
-        let remote_str = remote_addr.clone();
+        let conflict_clone = Arc::clone(&conflict_flag);
+        let legacy_clone = Arc::clone(&legacy_flag);
+        let lock_clone = Arc::clone(&sync_lock);
+        let target_clone = target.clone();
         let identity_clone = self.identity.clone();
         let fid_clone = id.clone();
         let dir_clone = dir.clone();
+        let lang_copy = self.language;
+
         self.rt.spawn(async move {
             while let Some(ev) = watch_rx.recv().await {
                 let fid_ev = ev.folder_id.clone();
                 let _ = ui_tx.send(UiUpdate::FolderChanged(ev)).await;
                 if auto_clone.load(Ordering::Relaxed) {
-                    if let Ok(addr) = remote_str.trim().parse::<SocketAddr>() {
-                        let d_mode = *dir_flag_clone.lock().unwrap();
-                        if let Ok(chunks) = sync_folder_with_policy(
-                            addr,
-                            &identity_clone,
-                            &fid_clone,
-                            &dir_clone,
-                            d_mode,
-                            ConflictResolutionPolicy::KeepBothCopy,
-                        )
-                        .await
-                        {
-                            if chunks > 0 {
+                    let Ok(_guard) = lock_clone.try_lock() else {
+                        continue;
+                    };
+                    let d_mode = *dir_flag_clone.lock().unwrap();
+                    let c_pol = conflict_policy_from_u8(conflict_clone.load(Ordering::Relaxed));
+                    let l_pol = legacy_policy_from_u8(legacy_clone.load(Ordering::Relaxed));
+                    let ctrl = TransferControl::new();
+                    match sync_shared_folder_endpoint(
+                        &dir_clone,
+                        &fid_clone,
+                        &target_clone,
+                        &identity_clone,
+                        d_mode,
+                        c_pol,
+                        l_pol,
+                        &ctrl,
+                    )
+                    .await
+                    {
+                        Ok(rep) => {
+                            let total =
+                                rep.items_transferred + rep.archived_legacy + rep.deleted_legacy;
+                            if total > 0 {
                                 let _ = ui_tx
                                     .send(UiUpdate::FolderStatus(
                                         fid_ev,
-                                        format!("Авто-синхр. ({chunks} бл.)"),
+                                        format!(
+                                            "{} ({})",
+                                            tr(lang_copy, "Авто-синхр.", "Auto-synced"),
+                                            total
+                                        ),
                                     ))
                                     .await;
                             }
+                        }
+                        Err(e) => {
+                            let _ = ui_tx
+                                .send(UiUpdate::FolderStatus(
+                                    fid_ev,
+                                    format!("{}: {e}", tr(lang_copy, "Ожидание", "Pending")),
+                                ))
+                                .await;
                         }
                     }
                 }
             }
         });
 
+        // 2. Periodic remote/second-side poll for Local / FTP / MTP / Peer-with-path endpoints
+        if !matches!(
+            &target,
+            SyncEndpoint::Peer {
+                remote_folder: None,
+                ..
+            }
+        ) {
+            let ui_tx_p = self.ui_tx.clone();
+            let auto_p = Arc::clone(&auto_flag);
+            let dir_p = Arc::clone(&dir_flag);
+            let conflict_p = Arc::clone(&conflict_flag);
+            let legacy_p = Arc::clone(&legacy_flag);
+            let lock_p = Arc::clone(&sync_lock);
+            let target_p = target.clone();
+            let id_p = self.identity.clone();
+            let fid_p = id.clone();
+            let path_p = dir.clone();
+            let poll_secs = match &target {
+                SyncEndpoint::Local { .. } => 6,
+                SyncEndpoint::Mtp { .. } => 15,
+                SyncEndpoint::Ftp { .. } | SyncEndpoint::Peer { .. } => 20,
+            };
+            self.rt.spawn(async move {
+                let mut had_error = false;
+                loop {
+                    tokio::time::sleep(Duration::from_secs(poll_secs)).await;
+                    if !auto_p.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    let Ok(_guard) = lock_p.try_lock() else {
+                        continue;
+                    };
+                    let d_mode = *dir_p.lock().unwrap();
+                    let c_pol = conflict_policy_from_u8(conflict_p.load(Ordering::Relaxed));
+                    let l_pol = legacy_policy_from_u8(legacy_p.load(Ordering::Relaxed));
+                    let ctrl = TransferControl::new();
+                    match sync_shared_folder_endpoint(
+                        &path_p, &fid_p, &target_p, &id_p, d_mode, c_pol, l_pol, &ctrl,
+                    )
+                    .await
+                    {
+                        Ok(rep) => {
+                            had_error = false;
+                            let total =
+                                rep.items_transferred + rep.archived_legacy + rep.deleted_legacy;
+                            if total > 0 {
+                                let _ = ui_tx_p
+                                    .send(UiUpdate::FolderStatus(
+                                        fid_p.clone(),
+                                        format!(
+                                            "{} ({})",
+                                            tr(lang_copy, "Авто-синхр.", "Auto-synced"),
+                                            total
+                                        ),
+                                    ))
+                                    .await;
+                            }
+                        }
+                        Err(e) => {
+                            if !had_error {
+                                had_error = true;
+                                let _ = ui_tx_p
+                                    .send(UiUpdate::FolderStatus(
+                                        fid_p.clone(),
+                                        format!(
+                                            "{}: {e}",
+                                            tr(lang_copy, "Ожидание цели", "Waiting target")
+                                        ),
+                                    ))
+                                    .await;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
         self.shared_folders.push(SharedFolderItem {
             id: id.clone(),
             path: dir.clone(),
             status: folder_status_label(auto_enabled, direction, self.language),
-            remote_addr,
+            remote_addr: remote_addr_compat,
+            target,
             auto_sync: auto_flag,
             direction,
+            legacy_policy,
+            legacy_flag,
             last_preview: None,
-            conflict_policy: ConflictResolutionPolicy::KeepBothCopy,
+            legacy_preview_count: 0,
+            conflict_policy,
+            conflict_flag,
+            sync_lock,
         });
         if persist {
             self.save_config();
@@ -691,25 +929,45 @@ impl LierSyncApp {
             CoreEvent::IncomingTransferRequest {
                 transfer_id,
                 from_peer,
+                peer_trusted,
+                medium,
                 file_name,
                 rel_path,
                 file_size,
                 responder,
             } => {
+                // If user recently clicked "Accept all / Reject all" for this sender in this batch, honor it cleanly.
+                let now = Instant::now();
+                self.batch_peer_decisions.retain(|_, (_, exp)| *exp > now);
+                if let Some(&(allowed, _)) = self.batch_peer_decisions.get(&from_peer) {
+                    if let Ok(mut guard) = responder.lock()
+                        && let Some(tx) = guard.take()
+                    {
+                        let _ = tx.send(allowed);
+                    }
+                    return;
+                }
+
                 self.pending_incoming.push(PendingIncomingOffer {
                     transfer_id,
                     from_peer: from_peer.clone(),
+                    peer_trusted,
+                    medium: medium.clone(),
                     file_name: file_name.clone(),
                     rel_path,
                     file_size,
                     responder,
                 });
-                if self.notify_on_receive && self.main_window.is_none() {
+                if self.main_window.is_none() {
                     send_os_notification(
                         "LierSync",
                         &format!(
-                            "{}: {file_name} ({from_peer})",
-                            tr(self.language, "Входящий файл", "Incoming file")
+                            "{} ({medium}): {file_name} <- {from_peer}",
+                            tr(
+                                self.language,
+                                "Требуется подтверждение приёма",
+                                "Confirm incoming file"
+                            )
                         ),
                     );
                 }
@@ -935,9 +1193,10 @@ impl LierSyncApp {
                     )
                 ));
             }
-            UiUpdate::FolderPreview(id, preview) => {
+            UiUpdate::FolderPreview(id, preview, legacy_count) => {
                 if let Some(f) = self.shared_folders.iter_mut().find(|f| f.id == id) {
                     f.last_preview = Some(preview);
+                    f.legacy_preview_count = legacy_count;
                 }
             }
             UiUpdate::PingResult {
@@ -1217,6 +1476,7 @@ impl LierSyncApp {
                 self.current_modifiers = modifiers;
                 if matches!(key, Key::Named(key::Named::Escape)) {
                     self.drag_hovering = false;
+                    self.outgoing_confirm_modal = false;
                     self.folder_sync_conflicts_modal = false;
                     self.folder_sync_confirm_delete_modal = false;
                     self.toasts.clear();
@@ -1253,7 +1513,7 @@ impl LierSyncApp {
                         },
                         Key::Named(key::Named::Enter) => {
                             if !self.send_queue.is_empty()
-                                && self.target_addr().is_some()
+                                && self.quick_send_ready()
                                 && !self.transfer_active
                             {
                                 return Task::done(Message::SendBatch);
@@ -1309,19 +1569,11 @@ impl LierSyncApp {
                 }
                 Task::none()
             }
-            Message::SelectPeer(idx) => {
-                self.selected_peer_idx = Some(idx);
-                if let Some(peer) = self.peers.get(idx) {
-                    self.manual_addr = peer.addr.to_string();
-                    self.new_folder_remote = peer.addr.to_string();
-                    self.save_config();
-                }
-                self.sync_clipboard_targets();
-                Task::none()
-            }
             Message::ManualAddrChanged(val) => {
-                self.manual_addr = val;
+                self.manual_addr = val.clone();
+                self.qs_draft.peer_addr = val;
                 self.selected_peer_idx = None;
+                self.qs_draft.peer_idx = None;
                 self.sync_clipboard_targets();
                 self.save_config();
                 Task::none()
@@ -1486,101 +1738,124 @@ impl LierSyncApp {
                 Task::none()
             }
             Message::SendBatch => {
-                let l = self.language;
-                if self.transfer_active {
+                if self.transfer_active || self.send_queue.is_empty() || !self.quick_send_ready() {
                     return Task::none();
                 }
-                if let Some(addr) = self.target_addr() {
-                    if !self.send_queue.is_empty() {
-                        let paths = self.send_queue.clone();
-                        let id = self.identity.clone();
-                        let ui_tx = self.ui_tx.clone();
-                        let control = TransferControl::new();
-                        let control_clone = control.clone();
-                        self.transfer_active = true;
-                        self.transfer_started_at = Some(Instant::now());
-                        self.transfer_speed_bps = 0.0;
-                        self.transfer_eta_secs = None;
-                        self.active_transfer_control = Some(control);
-                        self.send_progress = 0.0;
-                        self.file_progress = 0.0;
-                        self.send_status = format!(
-                            "{} {} -> {addr}...",
-                            tr(l, "Отправка", "Sending"),
-                            paths.len()
-                        );
-                        self.rt.spawn(async move {
-                            let res = send_quick_batch_controlled(
-                                addr,
-                                &id,
-                                &paths,
-                                &control_clone,
-                                |prog| {
-                                    let _ = ui_tx.try_send(UiUpdate::QuickSendProgress(prog));
-                                },
-                            )
-                            .await;
-                            match res {
-                                Ok(count) => {
-                                    let now = Local::now().format("%H:%M:%S").to_string();
-                                    let sent_recs: Vec<TransferRecord> = paths
-                                        .iter()
-                                        .map(|p| TransferRecord {
-                                            file_name: p
-                                                .file_name()
-                                                .and_then(|n| n.to_str())
-                                                .unwrap_or("item")
-                                                .to_string(),
-                                            peer: addr.to_string(),
-                                            path: p.display().to_string(),
-                                            content_uri: None,
-                                            bytes: std::fs::metadata(p)
-                                                .map(|m| m.len())
-                                                .unwrap_or(0),
-                                            time: now.clone(),
-                                            direction: TransferDirection::Sent,
-                                        })
-                                        .collect();
-                                    let _ =
-                                        ui_tx.send(UiUpdate::SentFilesRecorded(sent_recs)).await;
-                                    let _ = ui_tx
-                                        .send(UiUpdate::QuickSendFinished {
-                                            message: format!(
-                                                "{}: {count} -> {addr}",
-                                                tr(l, "Отправлено файлов", "Sent files")
-                                            ),
-                                            ok: true,
-                                            cancelled: false,
-                                        })
-                                        .await;
-                                }
-                                Err(lier_sync_core::LierError::Cancelled) => {
-                                    let _ = ui_tx
-                                        .send(UiUpdate::QuickSendFinished {
-                                            message: tr(
-                                                l,
-                                                "Отправка отменена пользователем",
-                                                "Transfer cancelled by user",
-                                            )
-                                            .to_string(),
-                                            ok: false,
-                                            cancelled: true,
-                                        })
-                                        .await;
-                                }
-                                Err(e) => {
-                                    let _ = ui_tx
-                                        .send(UiUpdate::QuickSendFinished {
-                                            message: format!("{}: {e}", tr(l, "Ошибка", "Error")),
-                                            ok: false,
-                                            cancelled: false,
-                                        })
-                                        .await;
-                                }
-                            }
-                        });
+                if self.confirm_outgoing_send {
+                    self.outgoing_confirm_modal = true;
+                    return Task::none();
+                }
+                self.start_quick_send_batch();
+                Task::none()
+            }
+            Message::ConfirmOutgoingSend(confirmed) => {
+                self.outgoing_confirm_modal = false;
+                if confirmed && !self.transfer_active && !self.send_queue.is_empty() {
+                    self.start_quick_send_batch();
+                }
+                Task::none()
+            }
+            Message::QuickSendModeChanged(mode) => {
+                self.qs_target_mode = mode;
+                if mode == QuickSendTargetMode::Mtp {
+                    return Task::done(Message::FolderSyncMtpRefresh);
+                }
+                if mode == QuickSendTargetMode::Bluetooth {
+                    return Task::done(Message::RefreshBtDevices);
+                }
+                Task::none()
+            }
+            Message::QuickSendPull => {
+                if self.transfer_active || !self.quick_send_pull_ready() {
+                    return Task::none();
+                }
+                self.start_quick_pull();
+                Task::none()
+            }
+            Message::DraftPeerSelected(ctx, idx) => {
+                match ctx {
+                    TargetContext::QuickSend => {
+                        self.selected_peer_idx = Some(idx);
+                        self.qs_draft.peer_idx = Some(idx);
+                        if let Some(peer) = self.peers.get(idx) {
+                            self.manual_addr = peer.addr.to_string();
+                            self.qs_draft.peer_addr = peer.addr.to_string();
+                            self.save_config();
+                        }
+                        self.sync_clipboard_targets();
+                    }
+                    TargetContext::NewSyncFolder => {
+                        self.new_folder_draft.peer_idx = Some(idx);
+                        if let Some(peer) = self.peers.get(idx) {
+                            self.new_folder_draft.peer_addr = peer.addr.to_string();
+                            self.new_folder_remote = peer.addr.to_string();
+                        }
                     }
                 }
+                Task::none()
+            }
+            Message::DraftPeerAddrChanged(ctx, val) => {
+                match ctx {
+                    TargetContext::QuickSend => {
+                        self.manual_addr = val.clone();
+                        self.qs_draft.peer_addr = val;
+                        self.selected_peer_idx = None;
+                        self.qs_draft.peer_idx = None;
+                        self.sync_clipboard_targets();
+                        self.save_config();
+                    }
+                    TargetContext::NewSyncFolder => {
+                        self.new_folder_draft.peer_addr = val.clone();
+                        self.new_folder_remote = val;
+                        self.new_folder_draft.peer_idx = None;
+                    }
+                }
+                Task::none()
+            }
+            Message::DraftPeerRemoteChanged(ctx, val) => {
+                self.draft_mut(ctx).peer_remote_folder = val;
+                Task::none()
+            }
+            Message::DraftLocalChanged(ctx, val) => {
+                self.draft_mut(ctx).local_path = val;
+                Task::none()
+            }
+            Message::DraftPickLocal(ctx) => {
+                Task::perform(async { rfd::FileDialog::new().pick_folder() }, move |dir| {
+                    Message::DraftLocalPicked(ctx, dir)
+                })
+            }
+            Message::DraftLocalPicked(ctx, Some(dir)) => {
+                self.draft_mut(ctx).local_path = dir.display().to_string();
+                Task::none()
+            }
+            Message::DraftLocalPicked(_, None) => Task::none(),
+            Message::DraftFtpHostChanged(ctx, s) => {
+                self.draft_mut(ctx).ftp_host = s;
+                Task::none()
+            }
+            Message::DraftFtpPortChanged(ctx, s) => {
+                self.draft_mut(ctx).ftp_port = s;
+                Task::none()
+            }
+            Message::DraftFtpUserChanged(ctx, s) => {
+                self.draft_mut(ctx).ftp_user = s;
+                Task::none()
+            }
+            Message::DraftFtpPassChanged(ctx, s) => {
+                self.draft_mut(ctx).ftp_pass = s;
+                Task::none()
+            }
+            Message::DraftFtpPathChanged(ctx, s) => {
+                self.draft_mut(ctx).ftp_path = s;
+                Task::none()
+            }
+            Message::DraftMtpSelect(ctx, idx) => {
+                self.draft_mut(ctx).mtp_selected_idx = Some(idx);
+                Task::none()
+            }
+            Message::DraftMtpPathChanged(ctx, s) => {
+                self.draft_mut(ctx).mtp_path = s;
                 Task::none()
             }
             Message::TogglePauseTransfer => {
@@ -1635,28 +1910,127 @@ impl LierSyncApp {
                 }
                 Task::none()
             }
-            Message::NewFolderIdChanged(s) => {
-                self.new_folder_id = s;
+            Message::RespondIncomingTransferAll(peer, accepted) => {
+                self.batch_peer_decisions.insert(
+                    peer.clone(),
+                    (accepted, Instant::now() + Duration::from_secs(15)),
+                );
+                let mut kept = Vec::new();
+                let mut resolved = 0usize;
+                for offer in self.pending_incoming.drain(..) {
+                    if offer.from_peer == peer {
+                        if let Ok(mut guard) = offer.responder.lock()
+                            && let Some(tx) = guard.take()
+                        {
+                            let _ = tx.send(accepted);
+                        }
+                        resolved += 1;
+                    } else {
+                        kept.push(offer);
+                    }
+                }
+                self.pending_incoming = kept;
+                self.push_log(format!(
+                    "{} ({resolved}): {peer}",
+                    if accepted {
+                        tr(
+                            self.language,
+                            "Приняты все файлы от",
+                            "Accepted all files from",
+                        )
+                    } else {
+                        tr(
+                            self.language,
+                            "Отклонены все файлы от",
+                            "Rejected all files from",
+                        )
+                    }
+                ));
                 Task::none()
             }
-            Message::NewFolderRemoteChanged(s) => {
-                self.new_folder_remote = s;
+            Message::NewFolderIdChanged(s) => {
+                self.new_folder_id = s;
                 Task::none()
             }
             Message::NewFolderDirectionSelected(dir_mode) => {
                 self.new_folder_direction = dir_mode;
                 Task::none()
             }
-            Message::PickSyncFolder => Task::perform(
-                async { rfd::FileDialog::new().pick_folder() },
-                Message::SyncFolderPicked,
-            ),
+            Message::NewFolderModeChanged(mode) => {
+                self.new_folder_target_mode = mode;
+                if mode == SyncFolderTargetMode::Mtp {
+                    return Task::done(Message::FolderSyncMtpRefresh);
+                }
+                Task::none()
+            }
+            Message::NewFolderLegacyPolicySelected(pol) => {
+                self.new_folder_legacy_policy = pol;
+                Task::none()
+            }
+            Message::NewFolderConflictPolicySelected(pol) => {
+                self.new_folder_conflict_policy = pol;
+                Task::none()
+            }
+            Message::PickSyncFolder => {
+                let l = self.language;
+                if self.new_folder_id.trim().is_empty() {
+                    self.push_toast(
+                        tr(l, "Укажите ID папки", "Enter folder ID").to_string(),
+                        ToastKind::Warning,
+                    );
+                    return Task::none();
+                }
+                if let Err(code) = self.new_folder_draft.to_sync_endpoint(
+                    self.new_folder_target_mode,
+                    &self.peers,
+                    &self.folder_sync_mtp_devices,
+                ) {
+                    let msg = match code {
+                        "invalid_peer" => tr(
+                            l,
+                            "Выберите пир или введите корректный IP:порт",
+                            "Select a peer or enter valid IP:port",
+                        ),
+                        "empty_local" => tr(
+                            l,
+                            "Выберите целевую локальную папку",
+                            "Select target local folder",
+                        ),
+                        "invalid_ftp" => tr(
+                            l,
+                            "Укажите корректные параметры FTP",
+                            "Enter valid FTP settings",
+                        ),
+                        "no_mtp" => tr(l, "Выберите USB MTP устройство", "Select a USB MTP device"),
+                        _ => tr(
+                            l,
+                            "Проверьте параметры подключения",
+                            "Check connection parameters",
+                        ),
+                    };
+                    self.push_toast(msg.to_string(), ToastKind::Warning);
+                    return Task::none();
+                }
+                Task::perform(
+                    async { rfd::FileDialog::new().pick_folder() },
+                    Message::SyncFolderPicked,
+                )
+            }
             Message::SyncFolderPicked(Some(dir)) => {
                 let id = self.new_folder_id.trim().to_string();
                 if !id.is_empty() {
-                    let remote = self.new_folder_remote.clone();
-                    let dir_mode = self.new_folder_direction;
-                    self.mount_shared_folder(id, dir, remote, true, dir_mode, true);
+                    if let Ok(target) = self.new_folder_draft.to_sync_endpoint(
+                        self.new_folder_target_mode,
+                        &self.peers,
+                        &self.folder_sync_mtp_devices,
+                    ) {
+                        let dir_mode = self.new_folder_direction;
+                        let conf_pol = self.new_folder_conflict_policy;
+                        let leg_pol = self.new_folder_legacy_policy;
+                        self.mount_shared_folder(
+                            id, dir, target, true, dir_mode, conf_pol, leg_pol, true,
+                        );
+                    }
                 }
                 Task::none()
             }
@@ -1683,7 +2057,21 @@ impl LierSyncApp {
             Message::ChangeFolderConflictPolicy(idx, policy) => {
                 if let Some(folder) = self.shared_folders.get_mut(idx) {
                     folder.conflict_policy = policy;
+                    folder
+                        .conflict_flag
+                        .store(conflict_policy_to_u8(policy), Ordering::Relaxed);
                 }
+                self.save_config();
+                Task::none()
+            }
+            Message::ChangeFolderLegacyPolicy(idx, policy) => {
+                if let Some(folder) = self.shared_folders.get_mut(idx) {
+                    folder.legacy_policy = policy;
+                    folder
+                        .legacy_flag
+                        .store(legacy_policy_to_u8(policy), Ordering::Relaxed);
+                }
+                self.save_config();
                 Task::none()
             }
             Message::OpenOrCreateIgnoreFile(idx) => {
@@ -1728,84 +2116,123 @@ impl LierSyncApp {
             Message::CompareFolder(idx) => {
                 let l = self.language;
                 if let Some(folder) = self.shared_folders.get(idx) {
-                    if let Ok(addr) = folder.remote_addr.trim().parse::<SocketAddr>() {
-                        let fid = folder.id.clone();
-                        let dir = folder.path.clone();
-                        let id = self.identity.clone();
-                        let ui_tx = self.ui_tx.clone();
-                        self.rt.spawn(async move {
-                            match compare_folder_with_peer(addr, &id, &fid, &dir).await {
-                                Ok(preview) => {
-                                    let _ = ui_tx.send(UiUpdate::FolderPreview(fid, preview)).await;
-                                }
-                                Err(e) => {
-                                    let _ = ui_tx
-                                        .send(UiUpdate::FolderStatus(
-                                            fid,
-                                            format!(
-                                                "{}: {e}",
-                                                tr(l, "Ошибка сравнения", "Compare error")
-                                            ),
-                                        ))
-                                        .await;
-                                }
+                    let fid = folder.id.clone();
+                    let dir = folder.path.clone();
+                    let target = folder.target.clone();
+                    let direction = folder.direction;
+                    let conf_pol = folder.conflict_policy;
+                    let leg_pol = folder.legacy_policy;
+                    let id = self.identity.clone();
+                    let ui_tx = self.ui_tx.clone();
+                    self.rt.spawn(async move {
+                        let _ = ui_tx
+                            .send(UiUpdate::FolderStatus(
+                                fid.clone(),
+                                tr(l, "Сравнение...", "Comparing...").into(),
+                            ))
+                            .await;
+                        match compare_shared_folder_endpoint(
+                            &dir, &fid, &target, &id, direction, conf_pol, leg_pol,
+                        )
+                        .await
+                        {
+                            Ok(res) => {
+                                let _ = ui_tx
+                                    .send(UiUpdate::FolderPreview(
+                                        fid.clone(),
+                                        res.preview,
+                                        res.legacy_count,
+                                    ))
+                                    .await;
+                                let _ = ui_tx
+                                    .send(UiUpdate::FolderStatus(
+                                        fid,
+                                        tr(l, "Сравнение завершено", "Compared").into(),
+                                    ))
+                                    .await;
                             }
-                        });
-                    }
+                            Err(e) => {
+                                let _ = ui_tx
+                                    .send(UiUpdate::FolderStatus(
+                                        fid,
+                                        format!(
+                                            "{}: {e}",
+                                            tr(l, "Ошибка сравнения", "Compare error")
+                                        ),
+                                    ))
+                                    .await;
+                            }
+                        }
+                    });
                 }
                 Task::none()
             }
             Message::SyncFolder(idx) => {
                 let l = self.language;
                 if let Some(folder) = self.shared_folders.get(idx) {
-                    if let Ok(addr) = folder.remote_addr.trim().parse::<SocketAddr>() {
-                        let fid = folder.id.clone();
-                        let dir = folder.path.clone();
-                        let dir_mode = folder.direction;
-                        let policy = folder.conflict_policy;
-                        let id = self.identity.clone();
-                        let ui_tx = self.ui_tx.clone();
-                        self.rt.spawn(async move {
-                            let _ = ui_tx
-                                .send(UiUpdate::FolderStatus(
-                                    fid.clone(),
-                                    tr(l, "Синхронизация...", "Syncing...").into(),
-                                ))
-                                .await;
-                            match sync_folder_with_policy(addr, &id, &fid, &dir, dir_mode, policy)
-                                .await
-                            {
-                                Ok(chunks) => {
-                                    let _ = ui_tx
-                                        .send(UiUpdate::FolderStatus(
-                                            fid.clone(),
-                                            format!(
-                                                "{} ({chunks} {})",
-                                                tr(l, "Синхронизировано", "Synced"),
-                                                tr(l, "бл.", "chunks")
-                                            ),
-                                        ))
-                                        .await;
-                                    let _ = ui_tx
-                                        .send(UiUpdate::Log(format!(
-                                            "{} '{fid}' ({}): {} {chunks}",
-                                            tr(l, "Папка", "Folder"),
-                                            dir_mode.label(l),
-                                            tr(l, "обновлено блоков:", "updated chunks:")
-                                        )))
-                                        .await;
-                                }
-                                Err(e) => {
-                                    let _ = ui_tx
-                                        .send(UiUpdate::FolderStatus(
-                                            fid,
-                                            format!("{}: {e}", tr(l, "Ошибка", "Error")),
-                                        ))
-                                        .await;
-                                }
+                    let fid = folder.id.clone();
+                    let dir = folder.path.clone();
+                    let target = folder.target.clone();
+                    let dir_mode = folder.direction;
+                    let policy = folder.conflict_policy;
+                    let legacy_policy = folder.legacy_policy;
+                    let lock = Arc::clone(&folder.sync_lock);
+                    let id = self.identity.clone();
+                    let ui_tx = self.ui_tx.clone();
+                    self.rt.spawn(async move {
+                        let _guard = lock.lock().await;
+                        let _ = ui_tx
+                            .send(UiUpdate::FolderStatus(
+                                fid.clone(),
+                                tr(l, "Синхронизация...", "Syncing...").into(),
+                            ))
+                            .await;
+                        let ctrl = TransferControl::new();
+                        match sync_shared_folder_endpoint(
+                            &dir,
+                            &fid,
+                            &target,
+                            &id,
+                            dir_mode,
+                            policy,
+                            legacy_policy,
+                            &ctrl,
+                        )
+                        .await
+                        {
+                            Ok(rep) => {
+                                let msg = format!(
+                                    "{} ({}: {}, {}: {}, {}: {})",
+                                    tr(l, "Синхронизировано", "Synced"),
+                                    tr(l, "перед.", "xfer"),
+                                    rep.items_transferred,
+                                    tr(l, "архив", "arch"),
+                                    rep.archived_legacy,
+                                    tr(l, "удал.", "del"),
+                                    rep.deleted_legacy,
+                                );
+                                let _ = ui_tx.send(UiUpdate::FolderStatus(fid.clone(), msg)).await;
+                                let _ = ui_tx
+                                    .send(UiUpdate::Log(format!(
+                                        "{} '{fid}' [{}]: xfer={}, arch={}, del={}",
+                                        tr(l, "Папка", "Folder"),
+                                        target.mode_label(l),
+                                        rep.items_transferred,
+                                        rep.archived_legacy,
+                                        rep.deleted_legacy
+                                    )))
+                                    .await;
                             }
-                        });
-                    }
+                            Err(e) => {
+                                let _ = ui_tx
+                                    .send(UiUpdate::FolderStatus(
+                                        fid,
+                                        format!("{}: {e}", tr(l, "Ошибка", "Error")),
+                                    ))
+                                    .await;
+                            }
+                        }
+                    });
                 }
                 Task::none()
             }
@@ -2061,9 +2488,18 @@ impl LierSyncApp {
                 self.save_config();
                 Task::none()
             }
-            Message::ToggleConfirmIncoming(v) => {
-                self.confirm_incoming_files = v;
-                self.confirm_incoming_flag.store(v, Ordering::Relaxed);
+            Message::SelectIncomingPolicy(pol) => {
+                self.incoming_policy = pol;
+                let ask = pol != IncomingTransferPolicy::AutoAccept;
+                self.confirm_incoming_files = ask;
+                self.confirm_incoming_flag.store(ask, Ordering::Relaxed);
+                self.incoming_policy_atomic
+                    .store(pol.as_u8(), Ordering::Relaxed);
+                self.save_config();
+                Task::none()
+            }
+            Message::ToggleConfirmOutgoing(v) => {
+                self.confirm_outgoing_send = v;
                 self.save_config();
                 Task::none()
             }
@@ -2313,29 +2749,8 @@ impl LierSyncApp {
                     ));
                     return Task::none();
                 }
-                let mac = self.selected_bt_mac.clone();
-                let id = self.identity.clone();
-                let paths = self.send_queue.clone();
-                let ui_tx = self.ui_tx.clone();
-                self.push_log(tr(
-                    l,
-                    "Отправка файлов по Bluetooth...",
-                    "Sending files via Bluetooth...",
-                ));
-                self.rt.spawn(async move {
-                    let msg = match send_bluetooth_quick_batch(mac, id, paths).await {
-                        Ok(n) => format!(
-                            "{}: {n}",
-                            tr(
-                                l,
-                                "Отправлено файлов по Bluetooth",
-                                "Sent files via Bluetooth"
-                            )
-                        ),
-                        Err(e) => format!("{}: {e}", tr(l, "Ошибка Bluetooth", "Bluetooth error")),
-                    };
-                    let _ = ui_tx.send(UiUpdate::Log(msg)).await;
-                });
+                self.qs_target_mode = QuickSendTargetMode::Bluetooth;
+                self.start_quick_send_batch();
                 Task::none()
             }
             Message::InstallSendToShortcut => Task::perform(
@@ -2840,7 +3255,8 @@ impl LierSyncApp {
                         Err(_) => {
                             let Some(addr) = self.target_addr() else {
                                 self.push_toast(
-                                    tr(l, "Сначала выберите пир", "Select a peer first").to_string(),
+                                    tr(l, "Сначала выберите пир", "Select a peer first")
+                                        .to_string(),
                                     ToastKind::Warning,
                                 );
                                 return Task::none();
@@ -3153,7 +3569,7 @@ impl LierSyncApp {
         let logo_widget = iced_image(self.logo_handle.clone()).width(28).height(28);
         let accent_teal = p.accent_teal;
 
-        let version_badge = container(text("v1.4").size(11).color(accent_teal))
+        let version_badge = container(text("v1.5").size(11).color(accent_teal))
             .padding([3, 8])
             .style(move |theme| {
                 let pal = theme::LierPalette::from_theme(theme);
@@ -3331,6 +3747,9 @@ impl LierSyncApp {
         if let Some(modal) = views::overlays::incoming_approval_modal(self, p) {
             layers.push(modal);
         }
+        if let Some(modal) = views::overlays::outgoing_confirm_modal(self, p) {
+            layers.push(modal);
+        }
         if let Some(modal) = views::overlays::folder_sync_conflict_modal(self, p) {
             layers.push(modal);
         }
@@ -3502,6 +3921,297 @@ impl LierSyncApp {
         }
     }
 
+    fn draft_mut(&mut self, ctx: TargetContext) -> &mut EndpointDraft {
+        match ctx {
+            TargetContext::QuickSend => &mut self.qs_draft,
+            TargetContext::NewSyncFolder => &mut self.new_folder_draft,
+        }
+    }
+
+    fn start_quick_send_batch(&mut self) {
+        let l = self.language;
+        if self.transfer_active || self.send_queue.is_empty() || !self.quick_send_ready() {
+            return;
+        }
+        let paths = self.send_queue.clone();
+        let id = self.identity.clone();
+        let ui_tx = self.ui_tx.clone();
+        let control = TransferControl::new();
+        let control_clone = control.clone();
+        let target_label = self.active_recipient_label();
+        let mode = self.qs_target_mode;
+        let peer_addr = self.target_addr();
+        let bt_mac = self.selected_bt_mac.clone();
+        let ftp_cfg = self.qs_draft.build_ftp_config().ok();
+        let mtp_dev = self
+            .qs_draft
+            .mtp_selected_idx
+            .and_then(|i| self.folder_sync_mtp_devices.get(i))
+            .map(|d| d.device_id.clone());
+        let mtp_sub = self.qs_draft.mtp_path.trim().to_string();
+        let local_dir = PathBuf::from(self.qs_draft.local_path.trim());
+
+        self.transfer_active = true;
+        self.transfer_started_at = Some(Instant::now());
+        self.transfer_speed_bps = 0.0;
+        self.transfer_eta_secs = None;
+        self.active_transfer_control = Some(control);
+        self.send_progress = 0.0;
+        self.file_progress = 0.0;
+        self.send_status = format!(
+            "{} {} -> {target_label}...",
+            tr(l, "Отправка", "Sending"),
+            paths.len()
+        );
+
+        self.rt.spawn(async move {
+            let ui_prog = ui_tx.clone();
+            let res = match mode {
+                QuickSendTargetMode::Peer => {
+                    let Some(addr) = peer_addr else {
+                        return;
+                    };
+                    send_quick_batch_controlled(addr, &id, &paths, &control_clone, move |prog| {
+                        let _ = ui_prog.try_send(UiUpdate::QuickSendProgress(prog));
+                    })
+                    .await
+                }
+                QuickSendTargetMode::Bluetooth => {
+                    send_bluetooth_quick_batch_controlled(
+                        bt_mac,
+                        id,
+                        paths.clone(),
+                        &control_clone,
+                        move |prog| {
+                            let _ = ui_prog.try_send(UiUpdate::QuickSendProgress(prog));
+                        },
+                    )
+                    .await
+                }
+                QuickSendTargetMode::Ftp => {
+                    let Some(cfg) = ftp_cfg else {
+                        return;
+                    };
+                    send_quick_ftp_controlled(&cfg, &paths, &control_clone, move |prog| {
+                        let _ = ui_prog.try_send(UiUpdate::QuickSendProgress(prog));
+                    })
+                    .await
+                }
+                QuickSendTargetMode::Mtp => {
+                    let Some(dev_id) = mtp_dev else {
+                        return;
+                    };
+                    let paths_m = paths.clone();
+                    let ctrl_m = control_clone.clone();
+                    tokio::task::spawn_blocking(move || {
+                        send_quick_mtp_controlled(
+                            &dev_id,
+                            &mtp_sub,
+                            &paths_m,
+                            &ctrl_m,
+                            move |prog| {
+                                let _ = ui_prog.try_send(UiUpdate::QuickSendProgress(prog));
+                            },
+                        )
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(lier_sync_core::LierError::Protocol(e.to_string())))
+                }
+                QuickSendTargetMode::Local => {
+                    send_quick_local_controlled(
+                        local_dir,
+                        paths.clone(),
+                        &control_clone,
+                        move |prog| {
+                            let _ = ui_prog.try_send(UiUpdate::QuickSendProgress(prog));
+                        },
+                    )
+                    .await
+                }
+            };
+
+            match res {
+                Ok(count) => {
+                    let now = Local::now().format("%H:%M:%S").to_string();
+                    let sent_recs: Vec<TransferRecord> = paths
+                        .iter()
+                        .map(|p| TransferRecord {
+                            file_name: p
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("item")
+                                .to_string(),
+                            peer: target_label.clone(),
+                            path: p.display().to_string(),
+                            content_uri: None,
+                            bytes: std::fs::metadata(p).map(|m| m.len()).unwrap_or(0),
+                            time: now.clone(),
+                            direction: TransferDirection::Sent,
+                        })
+                        .collect();
+                    let _ = ui_tx.send(UiUpdate::SentFilesRecorded(sent_recs)).await;
+                    let _ = ui_tx
+                        .send(UiUpdate::QuickSendFinished {
+                            message: format!(
+                                "{}: {count} -> {target_label}",
+                                tr(l, "Отправлено файлов", "Sent files")
+                            ),
+                            ok: true,
+                            cancelled: false,
+                        })
+                        .await;
+                }
+                Err(lier_sync_core::LierError::Cancelled) => {
+                    let _ = ui_tx
+                        .send(UiUpdate::QuickSendFinished {
+                            message: tr(
+                                l,
+                                "Отправка отменена пользователем",
+                                "Transfer cancelled by user",
+                            )
+                            .to_string(),
+                            ok: false,
+                            cancelled: true,
+                        })
+                        .await;
+                }
+                Err(e) => {
+                    let _ = ui_tx
+                        .send(UiUpdate::QuickSendFinished {
+                            message: format!("{}: {e}", tr(l, "Ошибка", "Error")),
+                            ok: false,
+                            cancelled: false,
+                        })
+                        .await;
+                }
+            }
+        });
+    }
+
+    fn start_quick_pull(&mut self) {
+        let l = self.language;
+        if self.transfer_active || !self.quick_send_pull_ready() {
+            return;
+        }
+        let ui_tx = self.ui_tx.clone();
+        let control = TransferControl::new();
+        let control_clone = control.clone();
+        let target_label = self.active_recipient_label();
+        let mode = self.qs_target_mode;
+        let rx_dir = self.receive_dir.clone();
+        let ftp_cfg = self.qs_draft.build_ftp_config().ok();
+        let mtp_dev = self
+            .qs_draft
+            .mtp_selected_idx
+            .and_then(|i| self.folder_sync_mtp_devices.get(i))
+            .map(|d| d.device_id.clone());
+        let mtp_sub = self.qs_draft.mtp_path.trim().to_string();
+        let local_src = PathBuf::from(self.qs_draft.local_path.trim());
+
+        self.transfer_active = true;
+        self.transfer_started_at = Some(Instant::now());
+        self.transfer_speed_bps = 0.0;
+        self.transfer_eta_secs = None;
+        self.active_transfer_control = Some(control);
+        self.send_progress = 0.0;
+        self.file_progress = 0.0;
+        self.send_status = format!(
+            "{} <- {target_label}...",
+            tr(l, "Получение файлов", "Receiving files"),
+        );
+
+        self.rt.spawn(async move {
+            let ui_prog = ui_tx.clone();
+            let res = match mode {
+                QuickSendTargetMode::Ftp => {
+                    let Some(cfg) = ftp_cfg else {
+                        return;
+                    };
+                    pull_quick_ftp_controlled(&cfg, &rx_dir, &control_clone, move |prog| {
+                        let _ = ui_prog.try_send(UiUpdate::QuickSendProgress(prog));
+                    })
+                    .await
+                }
+                QuickSendTargetMode::Mtp => {
+                    let Some(dev_id) = mtp_dev else {
+                        return;
+                    };
+                    let rx_m = rx_dir.clone();
+                    let ctrl_m = control_clone.clone();
+                    tokio::task::spawn_blocking(move || {
+                        pull_quick_mtp_controlled(&dev_id, &mtp_sub, &rx_m, &ctrl_m, move |prog| {
+                            let _ = ui_prog.try_send(UiUpdate::QuickSendProgress(prog));
+                        })
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(lier_sync_core::LierError::Protocol(e.to_string())))
+                }
+                QuickSendTargetMode::Local => {
+                    pull_quick_local_controlled(local_src, rx_dir, &control_clone, move |prog| {
+                        let _ = ui_prog.try_send(UiUpdate::QuickSendProgress(prog));
+                    })
+                    .await
+                }
+                _ => Ok(Vec::new()),
+            };
+
+            match res {
+                Ok(pulled) => {
+                    let count = pulled.len();
+                    let now = Local::now().format("%H:%M:%S").to_string();
+                    let recs: Vec<TransferRecord> = pulled
+                        .into_iter()
+                        .map(|(rel, saved_path, bytes)| TransferRecord {
+                            file_name: rel,
+                            peer: target_label.clone(),
+                            path: saved_path.display().to_string(),
+                            content_uri: None,
+                            bytes,
+                            time: now.clone(),
+                            direction: TransferDirection::Received,
+                        })
+                        .collect();
+                    if !recs.is_empty() {
+                        let _ = ui_tx.send(UiUpdate::SentFilesRecorded(recs)).await;
+                    }
+                    let _ = ui_tx
+                        .send(UiUpdate::QuickSendFinished {
+                            message: format!(
+                                "{}: {count} <- {target_label}",
+                                tr(l, "Получено файлов", "Pulled files")
+                            ),
+                            ok: true,
+                            cancelled: false,
+                        })
+                        .await;
+                }
+                Err(lier_sync_core::LierError::Cancelled) => {
+                    let _ = ui_tx
+                        .send(UiUpdate::QuickSendFinished {
+                            message: tr(
+                                l,
+                                "Получение отменено пользователем",
+                                "Pull cancelled by user",
+                            )
+                            .to_string(),
+                            ok: false,
+                            cancelled: true,
+                        })
+                        .await;
+                }
+                Err(e) => {
+                    let _ = ui_tx
+                        .send(UiUpdate::QuickSendFinished {
+                            message: format!("{}: {e}", tr(l, "Ошибка", "Error")),
+                            ok: false,
+                            cancelled: false,
+                        })
+                        .await;
+                }
+            }
+        });
+    }
+
     fn build_ftp_config(&self) -> std::result::Result<lier_sync_core::FtpTargetConfig, ()> {
         let host = self.folder_sync_ftp_host.trim().to_string();
         if host.is_empty() {
@@ -3523,6 +4233,38 @@ impl LierSyncApp {
                 self.folder_sync_ftp_path.trim().to_string()
             },
         })
+    }
+}
+
+fn conflict_policy_to_u8(p: ConflictResolutionPolicy) -> u8 {
+    match p {
+        ConflictResolutionPolicy::KeepBothCopy => 0,
+        ConflictResolutionPolicy::KeepLocal => 1,
+        ConflictResolutionPolicy::KeepRemote => 2,
+    }
+}
+
+fn conflict_policy_from_u8(v: u8) -> ConflictResolutionPolicy {
+    match v {
+        1 => ConflictResolutionPolicy::KeepLocal,
+        2 => ConflictResolutionPolicy::KeepRemote,
+        _ => ConflictResolutionPolicy::KeepBothCopy,
+    }
+}
+
+fn legacy_policy_to_u8(p: LegacyFilePolicy) -> u8 {
+    match p {
+        LegacyFilePolicy::Keep => 0,
+        LegacyFilePolicy::Archive => 1,
+        LegacyFilePolicy::Delete => 2,
+    }
+}
+
+fn legacy_policy_from_u8(v: u8) -> LegacyFilePolicy {
+    match v {
+        1 => LegacyFilePolicy::Archive,
+        2 => LegacyFilePolicy::Delete,
+        _ => LegacyFilePolicy::Keep,
     }
 }
 
@@ -3610,6 +4352,7 @@ fn main() -> iced::Result {
 mod tests {
     use super::*;
     use crate::i18n::{ConflictChoice, ThemeChoice, conflict_choices, theme_choices};
+    use crate::state::FolderSyncBatchOp;
     use lier_sync_core::{AppLanguage, AppTheme};
 
     #[test]
@@ -3724,5 +4467,109 @@ mod tests {
             SyncPreset::TwoWay,
         );
         assert_eq!(test_items[1].action, SyncAction::CopyLeftToRight);
+    }
+
+    #[test]
+    fn endpoint_draft_resolves_all_sync_modes_and_validates_inputs() {
+        use lier_sync_core::{MtpDeviceInfo, PeerInfo};
+        use std::time::Instant;
+
+        let peers = vec![PeerInfo {
+            device_id: "p1".into(),
+            device_name: "Pixel".into(),
+            os: "android".into(),
+            addr: "192.168.43.10:47789".parse().unwrap(),
+            last_seen: Instant::now(),
+        }];
+        let mtp = vec![MtpDeviceInfo {
+            device_id: "usb-1".into(),
+            friendly_name: "Pixel 8".into(),
+            manufacturer: "Google".into(),
+            description: "MTP".into(),
+        }];
+
+        let mut draft = EndpointDraft::with_default_addr("192.168.1.20:47789".into());
+        assert_eq!(
+            draft.resolve_peer_addr(&peers),
+            Some("192.168.1.20:47789".parse().unwrap())
+        );
+        draft.peer_idx = Some(0);
+        assert_eq!(
+            draft.resolve_peer_addr(&peers),
+            Some("192.168.43.10:47789".parse().unwrap())
+        );
+
+        let peer_ep = draft
+            .to_sync_endpoint(SyncFolderTargetMode::Peer, &peers, &mtp)
+            .unwrap();
+        assert_eq!(
+            peer_ep,
+            SyncEndpoint::Peer {
+                addr: "192.168.43.10:47789".into(),
+                remote_folder: None,
+            }
+        );
+
+        assert_eq!(
+            draft.to_sync_endpoint(SyncFolderTargetMode::Local, &peers, &mtp),
+            Err("empty_local")
+        );
+        draft.local_path = "D:\\SyncTarget".into();
+        assert_eq!(
+            draft
+                .to_sync_endpoint(SyncFolderTargetMode::Local, &peers, &mtp)
+                .unwrap(),
+            SyncEndpoint::Local {
+                path: "D:\\SyncTarget".into(),
+            }
+        );
+
+        draft.ftp_host = "192.168.43.1".into();
+        draft.ftp_port = "2121".into();
+        draft.ftp_path = "/Music".into();
+        assert_eq!(
+            draft
+                .to_sync_endpoint(SyncFolderTargetMode::Ftp, &peers, &mtp)
+                .unwrap()
+                .summary_label(),
+            "ftp://192.168.43.1:2121/Music"
+        );
+
+        assert_eq!(
+            draft
+                .to_sync_endpoint(SyncFolderTargetMode::Mtp, &peers, &mtp)
+                .unwrap()
+                .mode_label(AppLanguage::En),
+            "USB MTP"
+        );
+    }
+
+    #[test]
+    fn i18n_legacy_and_incoming_policy_choices_and_u8_roundtrips_work() {
+        use crate::i18n::{
+            IncomingPolicyChoice, LegacyChoice, incoming_policy_choices, legacy_choices,
+        };
+
+        assert_eq!(legacy_choices(AppLanguage::Ru).len(), 3);
+        assert_eq!(
+            LegacyChoice(LegacyFilePolicy::Archive, AppLanguage::En).to_string(),
+            "Move to archive"
+        );
+        assert_eq!(incoming_policy_choices(AppLanguage::En).len(), 3);
+        assert_eq!(
+            IncomingPolicyChoice(IncomingTransferPolicy::TrustedOnly, AppLanguage::Ru).to_string(),
+            "Доверенные без запроса"
+        );
+
+        for p in [
+            ConflictResolutionPolicy::KeepBothCopy,
+            ConflictResolutionPolicy::KeepLocal,
+            ConflictResolutionPolicy::KeepRemote,
+        ] {
+            assert_eq!(conflict_policy_from_u8(conflict_policy_to_u8(p)), p);
+        }
+        for lp in LegacyFilePolicy::ALL {
+            assert_eq!(legacy_policy_from_u8(legacy_policy_to_u8(lp)), lp);
+        }
     }
 }

@@ -743,14 +743,16 @@ where
                                 SyncAction::CopyLeftToRight => {
                                     if left_path.exists() {
                                         copy_file_preserving_parents(&left_path, &right_path)?;
-                                        transferred = item.left.as_ref().map(|f| f.size).unwrap_or(0);
+                                        transferred =
+                                            item.left.as_ref().map(|f| f.size).unwrap_or(0);
                                         kind = 1;
                                     }
                                 }
                                 SyncAction::CopyRightToLeft => {
                                     if right_path.exists() {
                                         copy_file_preserving_parents(&right_path, &left_path)?;
-                                        transferred = item.right.as_ref().map(|f| f.size).unwrap_or(0);
+                                        transferred =
+                                            item.right.as_ref().map(|f| f.size).unwrap_or(0);
                                         kind = 2;
                                     }
                                 }
@@ -758,8 +760,10 @@ where
                                     if left_path.exists() && right_path.exists() {
                                         let _ = create_conflict_copy(&left_path)?;
                                         let _ = create_conflict_copy(&right_path)?;
-                                        let l_size = item.left.as_ref().map(|f| f.size).unwrap_or(0);
-                                        let r_size = item.right.as_ref().map(|f| f.size).unwrap_or(0);
+                                        let l_size =
+                                            item.left.as_ref().map(|f| f.size).unwrap_or(0);
+                                        let r_size =
+                                            item.right.as_ref().map(|f| f.size).unwrap_or(0);
                                         if l_size >= r_size {
                                             copy_file_preserving_parents(&left_path, &right_path)?;
                                         } else {

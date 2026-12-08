@@ -2,6 +2,8 @@
 
 use crate::channel::ChannelPolicy;
 use crate::error::Result;
+use crate::ftp_sync::FtpTargetConfig;
+use crate::merkle::ConflictResolutionPolicy;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::fs;
@@ -103,14 +105,249 @@ pub struct TransferRecord {
     pub direction: TransferDirection,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LegacyFilePolicy {
+    /// Leave extra/old files on the target untouched (safest default).
+    #[default]
+    Keep,
+    /// Move extra/old files into `.liersync-archive/` on the target instead of deleting them.
+    Archive,
+    /// Delete extra/old files from the target (mirror behavior).
+    Delete,
+}
+
+impl LegacyFilePolicy {
+    pub const ALL: [LegacyFilePolicy; 3] = [
+        LegacyFilePolicy::Keep,
+        LegacyFilePolicy::Archive,
+        LegacyFilePolicy::Delete,
+    ];
+
+    pub fn label(self, lang: AppLanguage) -> &'static str {
+        match (self, lang) {
+            (LegacyFilePolicy::Keep, AppLanguage::Ru) => "Не трогать старые",
+            (LegacyFilePolicy::Archive, AppLanguage::Ru) => "Переместить в архив",
+            (LegacyFilePolicy::Delete, AppLanguage::Ru) => "Удалять лишние",
+            (LegacyFilePolicy::Keep, AppLanguage::En) => "Keep old files",
+            (LegacyFilePolicy::Archive, AppLanguage::En) => "Move to archive",
+            (LegacyFilePolicy::Delete, AppLanguage::En) => "Delete extra files",
+        }
+    }
+
+    pub fn description(self, lang: AppLanguage) -> &'static str {
+        match (self, lang) {
+            (LegacyFilePolicy::Keep, AppLanguage::Ru) => {
+                "Новые и изменённые файлы передаются; старые файлы на приёмнике остаются нетронутыми."
+            }
+            (LegacyFilePolicy::Archive, AppLanguage::Ru) => {
+                "Старые/лишние файлы на приёмнике переносятся в папку .liersync-archive/ вместо удаления."
+            }
+            (LegacyFilePolicy::Delete, AppLanguage::Ru) => {
+                "Приёмник приводится к точному виду источника: лишние и старые файлы удаляются."
+            }
+            (LegacyFilePolicy::Keep, AppLanguage::En) => {
+                "New and modified files are synced; extra/old files on the target remain untouched."
+            }
+            (LegacyFilePolicy::Archive, AppLanguage::En) => {
+                "Extra/old files on the target are moved into .liersync-archive/ instead of being deleted."
+            }
+            (LegacyFilePolicy::Delete, AppLanguage::En) => {
+                "Target mirrors the source: extra and old files on the target are deleted."
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum IncomingTransferPolicy {
+    /// Always ask before receiving incoming Quick Send files.
+    #[default]
+    AskAlways,
+    /// Auto-accept from paired/trusted devices; ask for unknown peers.
+    TrustedOnly,
+    /// Accept all incoming transfers automatically without prompting.
+    AutoAccept,
+}
+
+impl IncomingTransferPolicy {
+    pub const ALL: [IncomingTransferPolicy; 3] = [
+        IncomingTransferPolicy::AskAlways,
+        IncomingTransferPolicy::TrustedOnly,
+        IncomingTransferPolicy::AutoAccept,
+    ];
+
+    pub fn as_u8(self) -> u8 {
+        match self {
+            IncomingTransferPolicy::AskAlways => 0,
+            IncomingTransferPolicy::TrustedOnly => 1,
+            IncomingTransferPolicy::AutoAccept => 2,
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => IncomingTransferPolicy::TrustedOnly,
+            2 => IncomingTransferPolicy::AutoAccept,
+            _ => IncomingTransferPolicy::AskAlways,
+        }
+    }
+
+    pub fn label(self, lang: AppLanguage) -> &'static str {
+        match (self, lang) {
+            (IncomingTransferPolicy::AskAlways, AppLanguage::Ru) => "Спрашивать всегда",
+            (IncomingTransferPolicy::TrustedOnly, AppLanguage::Ru) => "Доверенные без запроса",
+            (IncomingTransferPolicy::AutoAccept, AppLanguage::Ru) => "Принимать автоматически",
+            (IncomingTransferPolicy::AskAlways, AppLanguage::En) => "Always ask",
+            (IncomingTransferPolicy::TrustedOnly, AppLanguage::En) => "Auto for trusted",
+            (IncomingTransferPolicy::AutoAccept, AppLanguage::En) => "Auto-accept all",
+        }
+    }
+}
+
+fn default_ftp_root() -> String {
+    "/".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SyncEndpoint {
+    Peer {
+        addr: String,
+        #[serde(default)]
+        remote_folder: Option<String>,
+    },
+    Local {
+        path: String,
+    },
+    Ftp {
+        host: String,
+        port: u16,
+        #[serde(default)]
+        username: String,
+        #[serde(default)]
+        password: String,
+        #[serde(default = "default_ftp_root")]
+        remote_dir: String,
+    },
+    Mtp {
+        device_id: String,
+        #[serde(default)]
+        device_label: String,
+        #[serde(default)]
+        subpath: String,
+    },
+}
+
+impl SyncEndpoint {
+    pub fn mode_label(&self, lang: AppLanguage) -> &'static str {
+        match (self, lang) {
+            (SyncEndpoint::Peer { .. }, _) => "P2P",
+            (SyncEndpoint::Local { .. }, AppLanguage::Ru) => "Локальная",
+            (SyncEndpoint::Local { .. }, AppLanguage::En) => "Local",
+            (SyncEndpoint::Ftp { .. }, _) => "FTP",
+            (SyncEndpoint::Mtp { .. }, _) => "USB MTP",
+        }
+    }
+
+    pub fn summary_label(&self) -> String {
+        match self {
+            SyncEndpoint::Peer {
+                addr,
+                remote_folder,
+            } => match remote_folder
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(rf) => format!("{addr} ({rf})"),
+                None => addr.clone(),
+            },
+            SyncEndpoint::Local { path } => path.clone(),
+            SyncEndpoint::Ftp {
+                host,
+                port,
+                remote_dir,
+                ..
+            } => format!("ftp://{host}:{port}{remote_dir}"),
+            SyncEndpoint::Mtp {
+                device_label,
+                device_id,
+                subpath,
+            } => {
+                let name = if device_label.trim().is_empty() {
+                    device_id.as_str()
+                } else {
+                    device_label.as_str()
+                };
+                if subpath.trim().is_empty() {
+                    format!("mtp://{name}")
+                } else {
+                    format!("mtp://{name}/{}", subpath.trim_start_matches('/'))
+                }
+            }
+        }
+    }
+
+    pub fn to_ftp_config(&self) -> Option<FtpTargetConfig> {
+        match self {
+            SyncEndpoint::Ftp {
+                host,
+                port,
+                username,
+                password,
+                remote_dir,
+            } => Some(FtpTargetConfig {
+                host: host.clone(),
+                port: *port,
+                username: username.clone(),
+                password: password.clone(),
+                remote_dir: if remote_dir.trim().is_empty() {
+                    "/".to_string()
+                } else {
+                    remote_dir.clone()
+                },
+            }),
+            _ => None,
+        }
+    }
+
+    pub fn from_ftp_config(cfg: &FtpTargetConfig) -> Self {
+        SyncEndpoint::Ftp {
+            host: cfg.host.clone(),
+            port: cfg.port,
+            username: cfg.username.clone(),
+            password: cfg.password.clone(),
+            remote_dir: cfg.remote_dir.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SharedFolderConfig {
     pub id: String,
     pub path: String,
+    #[serde(default)]
     pub remote_addr: String,
+    #[serde(default)]
+    pub target: Option<SyncEndpoint>,
     pub auto_sync: bool,
     #[serde(default)]
     pub direction: SyncDirection,
+    #[serde(default)]
+    pub legacy_policy: LegacyFilePolicy,
+    #[serde(default)]
+    pub conflict_policy: ConflictResolutionPolicy,
+}
+
+impl SharedFolderConfig {
+    pub fn effective_target(&self) -> SyncEndpoint {
+        self.target.clone().unwrap_or_else(|| SyncEndpoint::Peer {
+            addr: self.remote_addr.clone(),
+            remote_folder: None,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -180,6 +417,10 @@ pub struct AppConfig {
     pub minimize_to_tray_on_close: bool,
     #[serde(default)]
     pub confirm_incoming_files: bool,
+    #[serde(default)]
+    pub incoming_policy: IncomingTransferPolicy,
+    #[serde(default)]
+    pub confirm_outgoing_send: bool,
     #[serde(default = "default_true")]
     pub notify_on_receive: bool,
     #[serde(default)]
@@ -202,7 +443,9 @@ impl Default for AppConfig {
             pairing_pin: String::new(),
             trusted_peers: Vec::new(),
             minimize_to_tray_on_close: true,
-            confirm_incoming_files: false,
+            confirm_incoming_files: true,
+            incoming_policy: IncomingTransferPolicy::AskAlways,
+            confirm_outgoing_send: true,
             notify_on_receive: true,
             autostart: false,
         }
@@ -256,5 +499,49 @@ mod tests {
         assert!(!cfg.confirm_incoming_files);
         assert!(cfg.notify_on_receive);
         assert!(!cfg.autostart);
+        assert_eq!(cfg.incoming_policy, IncomingTransferPolicy::AskAlways);
+    }
+
+    #[test]
+    fn shared_folder_legacy_migration_and_sync_endpoint_roundtrip() {
+        let old_json = r#"{
+            "id":"docs",
+            "path":"C:\\Docs",
+            "remote_addr":"192.168.1.50:47789",
+            "auto_sync":true
+        }"#;
+        let sf: SharedFolderConfig = serde_json::from_str(old_json).unwrap();
+        assert_eq!(
+            sf.effective_target(),
+            SyncEndpoint::Peer {
+                addr: "192.168.1.50:47789".into(),
+                remote_folder: None,
+            }
+        );
+        assert_eq!(sf.legacy_policy, LegacyFilePolicy::Keep);
+
+        let ftp_sf = SharedFolderConfig {
+            id: "music".into(),
+            path: "/tmp/music".into(),
+            remote_addr: String::new(),
+            target: Some(SyncEndpoint::Ftp {
+                host: "192.168.43.1".into(),
+                port: 2121,
+                username: "u".into(),
+                password: "p".into(),
+                remote_dir: "/Music".into(),
+            }),
+            auto_sync: true,
+            direction: SyncDirection::SendOnly,
+            legacy_policy: LegacyFilePolicy::Archive,
+            conflict_policy: ConflictResolutionPolicy::KeepLocal,
+        };
+        let encoded = serde_json::to_string(&ftp_sf).unwrap();
+        let decoded: SharedFolderConfig = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.legacy_policy, LegacyFilePolicy::Archive);
+        assert_eq!(
+            decoded.effective_target().summary_label(),
+            "ftp://192.168.43.1:2121/Music"
+        );
     }
 }

@@ -1,12 +1,12 @@
 <div align="center">
   <img src="crates/lier-sync-gui/assets/logo_128.png" width="96" height="96" alt="LierSync Logo" />
-  <h1>⚡🔄 LierSync v1.4 — Fast P2P File & Clipboard Sync</h1>
+  <h1>⚡🔄 LierSync v1.5 — Fast P2P File & Clipboard Sync</h1>
   <p><strong>Native cross-platform Desktop (Windows / Linux), CLI, and Android utility for fast file transfers, one-time & background folder synchronization (Local / P2P / FTP / USB MTP), and shared clipboard powered by Rust</strong></p>
 
   <p>
     <a href="README.md"><img src="https://img.shields.io/badge/Язык-Русский-8B0000?style=flat-square" alt="Русский" /></a>
     <a href="README_EN.md"><img src="https://img.shields.io/badge/Language-English-39C5BB?style=flat-square" alt="English" /></a>
-    <a href="https://github.com/LaRCorp/LierSync/releases"><img src="https://img.shields.io/badge/release-v1.4-39C5BB?style=flat-square" alt="Release v1.4" /></a>
+    <a href="https://github.com/LaRCorp/LierSync/releases"><img src="https://img.shields.io/badge/release-v1.5-39C5BB?style=flat-square" alt="Release v1.5" /></a>
     <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20%7C%20Android-8B0000?style=flat-square" alt="Windows | Linux | Android" />
     <img src="https://img.shields.io/badge/Rust-2024%20%7C%20iced%200.14%20%7C%20Jetpack%20Compose-39C5BB?style=flat-square" alt="Rust + iced + Jetpack Compose" />
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPLv3-10b981?style=flat-square" alt="GPLv3 License" /></a>
@@ -18,6 +18,13 @@
 Its shared P2P core is written in **Rust** (`tokio`), the desktop GUI runs on **iced** (GPU-accelerated + system tray), and the Android client is built with **Kotlin + Jetpack Compose** over a native JNI bridge (`libliersync_android.so`). Received files are saved directly into your Downloads directory (`Downloads\LierSync` on PC, `Download/LierSync` on Android).
 
 ---
+
+## What's New in v1.5
+
+- 🔀 **Multi-Channel Quick Send (Desktop & Android):** in addition to P2P peers and manual `IP:port`, **Quick Send** now supports **Bluetooth (RFCOMM SPP)**, **FTP** (send & pull to Downloads), **USB Phone (MTP)** (on Desktop), and **Local Folder / USB drive / network share**.
+- 🔄 **Multi-Channel Auto Sync (Shared Folders — Desktop & Android):** background and manual shared folder sync now supports discovered P2P peer picking, **Local Folder** (including Android SAF), **FTP**, and **USB Phone (MTP)** (on Desktop) instead of raw `IP:port` only.
+- 🗂️ **Old/Extra Files Policy:** clear choice for one-way sync targets — **Keep old files**, **Move to archive** (`.liersync-archive/`), or **Delete extra files**.
+- 🛡️ **Incoming & Outgoing Transfer Consent:** interactive approval modal for incoming **P2P & Bluetooth** transfers (`Always ask` / `Auto for trusted` / `Auto-accept all`) with **Accept / Accept all / Reject / Reject all**, plus optional outgoing confirmation before sending.
 
 ## What's New in v1.4
 
@@ -60,12 +67,14 @@ Its shared P2P core is written in **Rust** (`tokio`), the desktop GUI runs on **
 
 ### 📤 Quick Send (Files & Folders)
 - Queue any number of files and nested directories, **Drag & Drop** into the desktop window, or trigger transfers straight from Android Share / Windows `SendTo`.
+- Multi-channel transport selector right inside **Quick Send**: **Peer (P2P)**, **Bluetooth (RFCOMM SPP)**, **FTP** (send & pull to Downloads), **USB Phone (MTP)** (on Desktop), and **Local Folder / USB drive / network share**.
+- Interactive incoming transfer consent (**Accept / Accept all / Reject / Reject all**) for **P2P & Bluetooth** (`Always ask` / `Auto for trusted` / `Auto-accept all`), plus optional confirmation before sending.
 - **SHA-256** integrity verification on every transfer and persistent transfer history with **Open** and **Folder** actions.
 - Automatic LAN peer discovery via UDP multicast (`239.255.77.88:47788`) with broadcast fallback, manual `IP:port` entry with ping checks, and QR/PIN pairing.
 
-### 🔄 Folder Synchronization (Merkle Diff) & Change Tracking
-- Fixed **128 KiB** Merkle block hashing for fast diff comparison and delta syncing of only modified chunks.
-- Per-folder direction modes: **Bidirectional (Shared)**, **Send Only**, and **Receive Only**.
+### 🔄 Auto Folder Sync (Merkle Diff / Local / FTP / USB MTP) & Change Tracking
+- Connection modes per shared folder: **Peer (P2P)** (discovered peer picker or manual `IP:port` with **128 KiB** Merkle Diff), **Local Folder**, **FTP**, and **USB Phone (MTP)** (on Desktop).
+- Per-folder direction modes: **Bidirectional (Shared)**, **Send Only**, and **Receive Only**, plus clear old/extra file policies (**Keep old files**, **Move to `.liersync-archive/`**, or **Delete extra files**).
 - Diff preview (*download / upload / conflicts*), conflict preservation (`.sync-conflict-<date>`), and live change alerts when files are added, edited, or deleted.
 - Android supports `Download/LierSync`, app storage, and arbitrary custom folders via **SAF (`OpenDocumentTree`)**.
 
@@ -123,6 +132,7 @@ LierSync/
 │   │       ├── config.rs           # AppConfig, TrustedPeer, transfer history, folders
 │   │       ├── discovery.rs        # UDP multicast/broadcast LAN peer discovery (with power_save)
 │   │       ├── ecosystem.rs        # Local HTTP bridge (:8768) & single-instance file queue
+│   │       ├── endpoint_sync.rs    # Unified Quick Send / Auto-Sync engine (P2P / Local / FTP / MTP)
 │   │       ├── folder_sync.rs      # Dual-pane diff, scan cache & parallel local sync workers
 │   │       ├── fs_guard.rs         # SyncEchoGuard, mtime preservation, .liersync_part staging, TCP tuning
 │   │       ├── ftp_server.rs       # Built-in async FTP server (MLSD, MDTM/MFMT, REST, live events)
@@ -138,7 +148,9 @@ LierSync/
 │   │       └── watcher.rs          # Folder watcher with SyncEchoGuard anti-loop filtering
 │   ├── lier-sync-cli/              # Console client & headless node
 │   ├── lier-sync-gui/              # Native desktop GUI (iced 0.14 + tray + Win32 Registry/SendTo)
-│   │   └── src/views/folder_sync.rs # One-time sync view (filters, checkboxes, batch ops, FTP server)
+│   │   └── src/views/
+│   │       ├── folder_sync.rs      # One-time sync view (filters, checkboxes, batch ops, FTP server)
+│   │       └── target_picker.rs    # Reusable connection selector (P2P / BT / FTP / MTP / Local)
 │   └── lier-sync-android/          # JNI bridge for the Android client
 ├── mobile/                         # Android client (Kotlin + Jetpack Compose)
 │   ├── app/src/main/
@@ -199,10 +211,11 @@ cargo install cargo-ndk
 
 cd mobile
 .\build_rust_android.ps1
-gradle assembleDebug
+gradle :app:testDebugUnitTest
+gradle assembleRelease
 ```
 
-The APK will be generated at `mobile/app/build/outputs/apk/debug/app-debug.apk`.
+The release APK will be generated at `mobile/app/build/outputs/apk/release/app-release.apk` (or use `assembleDebug` for debug).
 
 ---
 

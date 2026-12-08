@@ -47,6 +47,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 import org.json.JSONArray
 import org.json.JSONObject
@@ -94,6 +96,17 @@ data class TransferHistoryItem(
 fun tr(lang: String, ru: String, en: String): String = if (lang == "en") en else ru
 
 @Immutable
+data class PendingIncomingOffer(
+    val transferId: String,
+    val fromPeer: String,
+    val peerTrusted: Boolean,
+    val medium: String,
+    val fileName: String,
+    val relPath: String?,
+    val fileSize: Long
+)
+
+@Immutable
 data class MobileSharedFolder(
     val id: String,
     val dirPath: String,
@@ -102,12 +115,66 @@ data class MobileSharedFolder(
     val directionCode: String, // "bidirectional" | "send_only" | "receive_only"
     val status: String,
     val preview: SyncPreviewDto? = null,
-    val safTreeUri: String? = null
+    val safTreeUri: String? = null,
+    val targetMode: String = "peer", // "peer" | "local" | "ftp"
+    val localTargetPath: String = "",
+    val localTargetSafUri: String? = null,
+    val ftpHost: String = "192.168.43.1",
+    val ftpPort: Int = 2121,
+    val ftpUser: String = "",
+    val ftpPass: String = "",
+    val ftpPath: String = "/",
+    val conflictPolicy: String = "keep_both", // "keep_both" | "keep_local" | "keep_remote"
+    val legacyPolicy: String = "keep" // "keep" | "archive" | "delete"
 ) {
     fun directionLabel(lang: String = LierSyncState.language.value): String = when (directionCode) {
         "send_only" -> tr(lang, "Отправитель", "Send only")
         "receive_only" -> tr(lang, "Получатель", "Receive only")
         else -> tr(lang, "Общая", "Both")
+    }
+
+    fun targetModeLabel(lang: String = LierSyncState.language.value): String = when (targetMode) {
+        "local" -> tr(lang, "Локальная", "Local")
+        "ftp" -> "FTP"
+        else -> "P2P"
+    }
+
+    fun targetSummary(): String = when (targetMode) {
+        "local" -> localTargetPath.ifBlank { "-" }
+        "ftp" -> "ftp://$ftpHost:$ftpPort$ftpPath"
+        else -> remoteAddr.ifBlank { "-" }
+    }
+
+    fun toFtpConfigJson(): String = JSONObject().apply {
+        put("host", ftpHost)
+        put("port", ftpPort)
+        put("username", ftpUser)
+        put("password", ftpPass)
+        put("remote_dir", ftpPath.ifBlank { "/" })
+    }.toString()
+
+    fun legacyPolicyLabel(lang: String = LierSyncState.language.value): String = when (legacyPolicy) {
+        "archive" -> tr(lang, "В архив", "Archive")
+        "delete" -> tr(lang, "Удалять лишние", "Delete extra")
+        else -> tr(lang, "Не трогать старые", "Keep old")
+    }
+
+    fun legacyPolicyDescription(lang: String = LierSyncState.language.value): String = when (legacyPolicy) {
+        "archive" -> tr(
+            lang,
+            "Старые/лишние файлы перемещаются в .liersync-archive/ вместо удаления.",
+            "Extra/old files are moved to .liersync-archive/ instead of being deleted."
+        )
+        "delete" -> tr(
+            lang,
+            "Приёмник зеркалируется: старые/лишние файлы удаляются.",
+            "Target mirrors source: extra/old files are deleted."
+        )
+        else -> tr(
+            lang,
+            "Новые и изменённые файлы передаются; старые файлы на приёмнике не удаляются.",
+            "New and modified files sync; old/extra files on target remain untouched."
+        )
     }
 }
 
@@ -171,6 +238,123 @@ object LierSyncState {
 
     private val _selectedBtMac = MutableStateFlow("")
     val selectedBtMac = _selectedBtMac.asStateFlow()
+
+    private val _incomingPolicy = MutableStateFlow("ask_always") // "ask_always" | "trusted_only" | "auto_accept"
+    val incomingPolicy = _incomingPolicy.asStateFlow()
+
+    private val _confirmOutgoingSend = MutableStateFlow(true)
+    val confirmOutgoingSend = _confirmOutgoingSend.asStateFlow()
+
+    private val _pendingIncoming = MutableStateFlow<List<PendingIncomingOffer>>(emptyList())
+    val pendingIncoming = _pendingIncoming.asStateFlow()
+
+    private val btPendingCallbacks = ConcurrentHashMap<String, (Boolean) -> Unit>()
+    private val batchPeerDecisions = ConcurrentHashMap<String, Pair<Boolean, Long>>()
+
+    fun setIncomingPolicy(policy: String) {
+        val norm = when (policy) {
+            "trusted_only", "auto_accept" -> policy
+            else -> "ask_always"
+        }
+        _incomingPolicy.value = norm
+        saveToDisk()
+        pushSecurityToNative()
+    }
+
+    fun setConfirmOutgoingSend(enabled: Boolean) {
+        _confirmOutgoingSend.value = enabled
+        saveToDisk()
+    }
+
+    fun enqueueIncomingOffer(offer: PendingIncomingOffer, btCallback: ((Boolean) -> Unit)? = null) {
+        val now = System.currentTimeMillis()
+        batchPeerDecisions.entries.removeIf { it.value.second <= now }
+        val cached = batchPeerDecisions[offer.fromPeer]
+        if (cached != null) {
+            if (btCallback != null) {
+                btCallback(cached.first)
+            } else {
+                LierSyncNative.respondIncomingTransfer(offer.transferId, cached.first)
+            }
+            return
+        }
+        if (btCallback != null) {
+            btPendingCallbacks[offer.transferId] = btCallback
+        }
+        _pendingIncoming.value = _pendingIncoming.value + offer
+    }
+
+    fun respondIncomingOffer(transferId: String, accepted: Boolean) {
+        val offer = _pendingIncoming.value.firstOrNull { it.transferId == transferId }
+        _pendingIncoming.value = _pendingIncoming.value.filterNot { it.transferId == transferId }
+        val btCb = btPendingCallbacks.remove(transferId)
+        if (btCb != null) {
+            btCb(accepted)
+        } else if (LierSyncNative.nativeLoaded) {
+            LierSyncNative.respondIncomingTransfer(transferId, accepted)
+        }
+        if (offer != null) {
+            val l = _language.value
+            val verb = if (accepted) tr(l, "Принят входящий файл", "Accepted incoming file")
+            else tr(l, "Отклонён входящий файл", "Rejected incoming file")
+            addLog("$verb: ${offer.fileName} (${offer.fromPeer})")
+        }
+    }
+
+    fun respondIncomingOfferAll(fromPeer: String, accepted: Boolean) {
+        batchPeerDecisions[fromPeer] = accepted to (System.currentTimeMillis() + 15_000L)
+        val matching = _pendingIncoming.value.filter { it.fromPeer == fromPeer }
+        _pendingIncoming.value = _pendingIncoming.value.filterNot { it.fromPeer == fromPeer }
+        for (offer in matching) {
+            val btCb = btPendingCallbacks.remove(offer.transferId)
+            if (btCb != null) {
+                btCb(accepted)
+            } else if (LierSyncNative.nativeLoaded) {
+                LierSyncNative.respondIncomingTransfer(offer.transferId, accepted)
+            }
+        }
+        val l = _language.value
+        val verb = if (accepted) tr(l, "Приняты все файлы от", "Accepted all files from")
+        else tr(l, "Отклонены все файлы от", "Rejected all files from")
+        addLog("$verb (${matching.size}): $fromPeer")
+    }
+
+    fun awaitIncomingDecisionBlocking(
+        transferId: String,
+        fromPeer: String,
+        peerTrusted: Boolean,
+        medium: String,
+        fileName: String,
+        relPath: String?,
+        fileSize: Long
+    ): Boolean {
+        val pol = _incomingPolicy.value
+        if (pol == "auto_accept") return true
+        if (pol == "trusted_only" && peerTrusted) return true
+        val now = System.currentTimeMillis()
+        batchPeerDecisions[fromPeer]?.let { (allowed, exp) ->
+            if (exp > now) return allowed
+        }
+        val latch = CountDownLatch(1)
+        var result = false
+        enqueueIncomingOffer(
+            PendingIncomingOffer(
+                transferId = transferId,
+                fromPeer = fromPeer,
+                peerTrusted = peerTrusted,
+                medium = medium,
+                fileName = fileName,
+                relPath = relPath,
+                fileSize = fileSize
+            )
+        ) { allowed ->
+            result = allowed
+            latch.countDown()
+        }
+        runCatching { latch.await(120, TimeUnit.SECONDS) }
+        btPendingCallbacks.remove(transferId)
+        return result
+    }
 
     fun setBtDevices(list: List<BtDeviceItem>) {
         _btDevices.value = list
@@ -241,6 +425,8 @@ object LierSyncState {
             _encryptTransport.value = root.optBoolean("encrypt_transport", true)
             _whitelistOnly.value = root.optBoolean("whitelist_only", false)
             _ecoBackground.value = root.optBoolean("eco_background", true)
+            _incomingPolicy.value = root.optString("incoming_policy", "ask_always").ifBlank { "ask_always" }
+            _confirmOutgoingSend.value = root.optBoolean("confirm_outgoing_send", true)
             root.optString("pairing_pin").takeIf { it.isNotBlank() }?.let { _pairingPin.value = it }
 
             val tpArr = root.optJSONArray("trusted_peers")
@@ -286,7 +472,17 @@ object LierSyncState {
                                 autoSync = auto,
                                 directionCode = dirCode,
                                 status = if (auto) tr(lang, "Авто", "Auto") else tr(lang, "Ручной", "Manual"),
-                                safTreeUri = safUri
+                                safTreeUri = safUri,
+                                targetMode = o.optString("target_mode", "peer").ifBlank { "peer" },
+                                localTargetPath = o.optString("local_target_path", ""),
+                                localTargetSafUri = o.optString("local_target_saf_uri").takeIf { it.isNotBlank() },
+                                ftpHost = o.optString("ftp_host", "192.168.43.1").ifBlank { "192.168.43.1" },
+                                ftpPort = o.optInt("ftp_port", 2121),
+                                ftpUser = o.optString("ftp_user", ""),
+                                ftpPass = o.optString("ftp_pass", ""),
+                                ftpPath = o.optString("ftp_path", "/").ifBlank { "/" },
+                                conflictPolicy = o.optString("conflict_policy", "keep_both").ifBlank { "keep_both" },
+                                legacyPolicy = o.optString("legacy_policy", "keep").ifBlank { "keep" }
                             )
                             add(f.copy(status = "${f.status} · ${f.directionLabel(lang)}"))
                         }
@@ -332,6 +528,8 @@ object LierSyncState {
                 put("encrypt_transport", _encryptTransport.value)
                 put("whitelist_only", _whitelistOnly.value)
                 put("eco_background", _ecoBackground.value)
+                put("incoming_policy", _incomingPolicy.value)
+                put("confirm_outgoing_send", _confirmOutgoingSend.value)
                 put("pairing_pin", _pairingPin.value)
 
                 val tpArr = JSONArray()
@@ -359,6 +557,18 @@ object LierSyncState {
                             if (!f.safTreeUri.isNullOrBlank()) {
                                 put("saf_tree_uri", f.safTreeUri)
                             }
+                            put("target_mode", f.targetMode)
+                            put("local_target_path", f.localTargetPath)
+                            if (!f.localTargetSafUri.isNullOrBlank()) {
+                                put("local_target_saf_uri", f.localTargetSafUri)
+                            }
+                            put("ftp_host", f.ftpHost)
+                            put("ftp_port", f.ftpPort)
+                            put("ftp_user", f.ftpUser)
+                            put("ftp_pass", f.ftpPass)
+                            put("ftp_path", f.ftpPath)
+                            put("conflict_policy", f.conflictPolicy)
+                            put("legacy_policy", f.legacyPolicy)
                         }
                     )
                 }
@@ -552,10 +762,12 @@ object LierSyncState {
     }
 
     fun pushSecurityToNative() {
+        if (!LierSyncNative.nativeLoaded) return
         val obj = JSONObject().apply {
             put("encrypt_transport", _encryptTransport.value)
             put("whitelist_only", _whitelistOnly.value)
             put("pairing_pin", _pairingPin.value)
+            put("incoming_policy", _incomingPolicy.value)
             val arr = JSONArray()
             for (tp in _trustedPeers.value) {
                 arr.put(
@@ -694,6 +906,26 @@ class LierSyncService : Service() {
                 val events = LierSyncNative.parseEvents(LierSyncNative.pollEventsJson())
                 for (ev in events) {
                     when (ev) {
+                        is MobileEvent.IncomingTransferRequest -> {
+                            LierSyncState.enqueueIncomingOffer(
+                                PendingIncomingOffer(
+                                    transferId = ev.transferId,
+                                    fromPeer = ev.fromPeer,
+                                    peerTrusted = ev.peerTrusted,
+                                    medium = ev.medium,
+                                    fileName = ev.fileName,
+                                    relPath = ev.relPath,
+                                    fileSize = ev.fileSize
+                                )
+                            )
+                            if (!LierSyncState.isUiVisible) {
+                                val l = LierSyncState.language.value
+                                postFolderAlertNotification(
+                                    ev.fromPeer,
+                                    "${tr(l, "Запрос приёма", "Incoming request")}: ${ev.fileName}"
+                                )
+                            }
+                        }
                         is MobileEvent.IncomingFile -> {
                             val l = LierSyncState.language.value
                             val (savedDisplay, uriStr) = exportToPublicDownloads(ev.savedPath, ev.fileName, ev.relPath)
@@ -777,29 +1009,28 @@ class LierSyncService : Service() {
                     if (changedToCheck.isNotEmpty()) {
                         checkFolderChanges(changedToCheck)
                     }
-                    if (hasLocalOrRelayNetwork()) {
-                        val toSync = if (fallbackDue) {
-                            folders.filter { it.autoSync }
-                        } else {
-                            folders.filter { it.autoSync && it.id in dirtyCopy }
-                        }
-                        for (folder in toSync) {
-                            val res = runFolderSyncWithSaf(applicationContext, folder)
-                            val obj = runCatching { JSONObject(res) }.getOrNull()
-                            if (obj?.optBoolean("ok") == true) {
-                                val chunks = obj.optInt("chunks", 0)
-                                if (chunks > 0) {
-                                    val l = LierSyncState.language.value
-                                    LierSyncState.addOrUpdateFolder(
-                                        folder.copy(
-                                            status = "${tr(l, "Авто-синхр.", "Auto-synced")} ($chunks ${tr(l, "бл.", "chunks")})"
-                                        )
+                    val netOk = hasLocalOrRelayNetwork()
+                    val toSync = if (fallbackDue) {
+                        folders.filter { it.autoSync && (netOk || it.targetMode == "local") }
+                    } else {
+                        folders.filter { it.autoSync && it.id in dirtyCopy && (netOk || it.targetMode == "local") }
+                    }
+                    for (folder in toSync) {
+                        val res = runFolderSyncWithSaf(applicationContext, folder)
+                        val obj = runCatching { JSONObject(res) }.getOrNull()
+                        if (obj?.optBoolean("ok") == true) {
+                            val chunks = obj.optInt("chunks", 0)
+                            if (chunks > 0) {
+                                val l = LierSyncState.language.value
+                                LierSyncState.addOrUpdateFolder(
+                                    folder.copy(
+                                        status = "${tr(l, "Авто-синхр.", "Auto-synced")} ($chunks)"
                                     )
-                                    LierSyncState.addLog(
-                                        "[${folder.id}] ${tr(l, "Автосинхронизация", "Auto-sync")}: $chunks ${tr(l, "блоков", "chunks")}"
-                                    )
-                                    folderSnapshots[folder.id] = snapshotLocalDir(File(folder.dirPath))
-                                }
+                                )
+                                LierSyncState.addLog(
+                                    "[${folder.id}] ${tr(l, "Автосинхронизация", "Auto-sync")}: $chunks"
+                                )
+                                folderSnapshots[folder.id] = snapshotLocalDir(File(folder.dirPath))
                             }
                         }
                     }
@@ -1316,10 +1547,52 @@ class LierSyncService : Service() {
         }
 
         fun sendBatchAsync(paths: List<String>, targetAddr: String) {
+            sendQuickModeAsync(
+                context = null,
+                mode = "peer",
+                target = targetAddr,
+                ftpConfigJson = "{}",
+                paths = paths,
+                displayTarget = targetAddr
+            )
+        }
+
+        fun sendQuickModeAsync(
+            context: Context?,
+            mode: String,
+            target: String,
+            ftpConfigJson: String,
+            paths: List<String>,
+            displayTarget: String
+        ) {
             val l = LierSyncState.language.value
             CoroutineScope(Dispatchers.IO).launch {
+                if (mode == "bluetooth" && context != null) {
+                    BluetoothSyncManager.sendFiles(context, target, paths)
+                        .onSuccess { count ->
+                            for (p in paths) {
+                                val f = File(p)
+                                LierSyncState.addTransferRecord(
+                                    fileName = f.name,
+                                    peer = displayTarget,
+                                    displayPath = p,
+                                    contentUri = null,
+                                    bytes = f.length(),
+                                    isSent = true
+                                )
+                            }
+                            LierSyncState.addLog("${tr(l, "Отправлено по Bluetooth", "Sent via Bluetooth")}: $count -> $displayTarget")
+                            showToastGlobal(context, "${tr(l, "Отправлено", "Sent")}: $count")
+                        }
+                        .onFailure { err ->
+                            LierSyncState.addLog("BT: ${err.message}")
+                            showToastGlobal(context, err.message ?: "Bluetooth error")
+                        }
+                    return@launch
+                }
+
                 val jsonArr = JSONArray(paths).toString()
-                val res = LierSyncNative.sendBatchJson(targetAddr, jsonArr)
+                val res = LierSyncNative.sendQuickModeJson(mode, target, ftpConfigJson, jsonArr)
                 val obj = runCatching { JSONObject(res) }.getOrNull()
                 if (obj?.optBoolean("ok") == true) {
                     val count = obj.optInt("sent_files", paths.size)
@@ -1327,18 +1600,117 @@ class LierSyncService : Service() {
                         val f = File(p)
                         LierSyncState.addTransferRecord(
                             fileName = f.name,
-                            peer = targetAddr,
+                            peer = displayTarget,
                             displayPath = p,
                             contentUri = null,
                             bytes = f.length(),
                             isSent = true
                         )
                     }
-                    LierSyncState.addLog("${tr(l, "Отправлено файлов", "Sent files")}: $count -> $targetAddr")
+                    val msg = "${tr(l, "Отправлено файлов", "Sent files")}: $count -> $displayTarget"
+                    LierSyncState.addLog(msg)
+                    context?.let { showToastGlobal(it, msg) }
                 } else {
-                    LierSyncState.addLog("${tr(l, "Ошибка отправки", "Send error")}: ${obj?.optString("error") ?: res}")
+                    val errMsg = "${tr(l, "Ошибка отправки", "Send error")}: ${obj?.optString("error") ?: res}"
+                    LierSyncState.addLog(errMsg)
+                    context?.let { showToastGlobal(it, errMsg) }
                 }
             }
+        }
+
+        fun pullQuickModeAsync(
+            context: Context,
+            mode: String,
+            target: String,
+            ftpConfigJson: String,
+            displayTarget: String
+        ) {
+            val l = LierSyncState.language.value
+            CoroutineScope(Dispatchers.IO).launch {
+                val staging = File(context.cacheDir, "pull_tmp_${System.nanoTime()}").apply { mkdirs() }
+                val res = LierSyncNative.pullQuickModeJson(mode, target, ftpConfigJson, staging.absolutePath)
+                val obj = runCatching { JSONObject(res) }.getOrNull()
+                if (obj?.optBoolean("ok") == true) {
+                    val arr = obj.optJSONArray("files") ?: JSONArray()
+                    for (i in 0 until arr.length()) {
+                        val item = arr.optJSONObject(i) ?: continue
+                        val rel = item.optString("rel_path")
+                        val saved = item.optString("saved_path")
+                        val bytes = item.optLong("bytes", 0L)
+                        val fname = File(saved).name
+                        val (savedDisplay, uriStr) = exportFileToDownloads(context, saved, fname, rel)
+                        LierSyncState.addTransferRecord(
+                            fileName = fname,
+                            peer = displayTarget,
+                            displayPath = savedDisplay,
+                            contentUri = uriStr,
+                            bytes = bytes,
+                            isSent = false
+                        )
+                    }
+                    runCatching { staging.deleteRecursively() }
+                    val msg = "${tr(l, "Получено файлов", "Pulled files")}: ${arr.length()} <- $displayTarget"
+                    LierSyncState.addLog(msg)
+                    showToastGlobal(context, msg)
+                } else {
+                    runCatching { staging.deleteRecursively() }
+                    val errMsg = "${tr(l, "Ошибка получения", "Pull error")}: ${obj?.optString("error") ?: res}"
+                    LierSyncState.addLog(errMsg)
+                    showToastGlobal(context, errMsg)
+                }
+            }
+        }
+
+        private fun exportFileToDownloads(
+            context: Context,
+            srcPath: String,
+            fileName: String,
+            relPath: String?
+        ): Pair<String, String?> {
+            val srcFile = File(srcPath)
+            if (!srcFile.exists()) return "Download/LierSync/$fileName" to null
+            val subDir = relPath?.replace('\\', '/')?.substringBeforeLast('/', "")?.trim('/').orEmpty()
+            val relativeDownloadPath = if (subDir.isNotEmpty()) {
+                "${Environment.DIRECTORY_DOWNLOADS}/LierSync/$subDir"
+            } else {
+                "${Environment.DIRECTORY_DOWNLOADS}/LierSync"
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val savedUri = runCatching {
+                    val ext = fileName.substringAfterLast('.', "").lowercase(Locale.ROOT)
+                    val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
+                    val values = ContentValues().apply {
+                        put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                        put(MediaStore.Downloads.MIME_TYPE, mime)
+                        put(MediaStore.Downloads.RELATIVE_PATH, relativeDownloadPath)
+                        put(MediaStore.Downloads.IS_PENDING, 1)
+                    }
+                    val resolver = context.contentResolver
+                    val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return@runCatching null
+                    resolver.openOutputStream(uri)?.use { out ->
+                        srcFile.inputStream().use { input -> input.copyTo(out) }
+                    }
+                    values.clear()
+                    values.put(MediaStore.Downloads.IS_PENDING, 0)
+                    resolver.update(uri, values, null, null)
+                    srcFile.delete()
+                    uri
+                }.getOrNull()
+                if (savedUri != null) {
+                    return "$relativeDownloadPath/$fileName" to savedUri.toString()
+                }
+            }
+            @Suppress("DEPRECATION")
+            val publicDir = File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                if (subDir.isNotEmpty()) "LierSync/$subDir" else "LierSync"
+            ).apply { mkdirs() }
+            val destFile = File(publicDir, fileName)
+            runCatching {
+                srcFile.copyTo(destFile, overwrite = true)
+                srcFile.delete()
+            }
+            return "Download/LierSync/${if (subDir.isNotEmpty()) "$subDir/" else ""}${destFile.name}" to Uri.fromFile(destFile).toString()
         }
 
         fun showToastGlobal(context: Context, message: String) {
@@ -1441,15 +1813,30 @@ class LierSyncService : Service() {
             if (safUri != null && folder.directionCode != "receive_only") {
                 mirrorSafToLocal(context, safUri, localDir)
             }
-            val res = LierSyncNative.syncFolderJson(
-                folder.remoteAddr,
-                folder.id,
-                folder.dirPath,
-                folder.directionCode
+            val rightSafUri = if (folder.targetMode == "local") {
+                folder.localTargetSafUri?.let { runCatching { Uri.parse(it) }.getOrNull() }
+            } else null
+            if (rightSafUri != null && folder.localTargetPath.isNotBlank() && folder.directionCode != "send_only") {
+                mirrorSafToLocal(context, rightSafUri, File(folder.localTargetPath).apply { mkdirs() })
+            }
+
+            val targetStr = if (folder.targetMode == "local") folder.localTargetPath else folder.remoteAddr
+            val res = LierSyncNative.syncSharedFolderEndpointJson(
+                mode = folder.targetMode,
+                folderId = folder.id,
+                dirPath = folder.dirPath,
+                target = targetStr,
+                ftpConfigJson = folder.toFtpConfigJson(),
+                directionCode = folder.directionCode,
+                conflictPolicy = folder.conflictPolicy,
+                legacyPolicy = folder.legacyPolicy
             )
             val obj = runCatching { JSONObject(res) }.getOrNull()
             if (safUri != null && obj?.optBoolean("ok") == true && folder.directionCode != "send_only") {
                 mirrorLocalToSaf(context, localDir, safUri)
+            }
+            if (rightSafUri != null && obj?.optBoolean("ok") == true && folder.localTargetPath.isNotBlank() && folder.directionCode != "receive_only") {
+                mirrorLocalToSaf(context, File(folder.localTargetPath), rightSafUri)
             }
             return res
         }
@@ -1460,7 +1847,23 @@ class LierSyncService : Service() {
             if (safUri != null && folder.directionCode != "receive_only") {
                 mirrorSafToLocal(context, safUri, localDir)
             }
-            return LierSyncNative.compareFolderJson(folder.remoteAddr, folder.id, folder.dirPath)
+            val rightSafUri = if (folder.targetMode == "local") {
+                folder.localTargetSafUri?.let { runCatching { Uri.parse(it) }.getOrNull() }
+            } else null
+            if (rightSafUri != null && folder.localTargetPath.isNotBlank()) {
+                mirrorSafToLocal(context, rightSafUri, File(folder.localTargetPath).apply { mkdirs() })
+            }
+            val targetStr = if (folder.targetMode == "local") folder.localTargetPath else folder.remoteAddr
+            return LierSyncNative.compareSharedFolderEndpointJson(
+                mode = folder.targetMode,
+                folderId = folder.id,
+                dirPath = folder.dirPath,
+                target = targetStr,
+                ftpConfigJson = folder.toFtpConfigJson(),
+                directionCode = folder.directionCode,
+                conflictPolicy = folder.conflictPolicy,
+                legacyPolicy = folder.legacyPolicy
+            )
         }
 
         private data class SafEntryMeta(

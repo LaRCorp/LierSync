@@ -185,6 +185,25 @@ object BluetoothSyncManager {
                         val fname = File(q.optString("file_name", "bt_file")).name
                         val rel = q.optString("rel_path").takeIf { it.isNotBlank() && it != "null" }
                         val sz = q.optLong("file_size", 0L)
+                        val allowed = LierSyncState.awaitIncomingDecisionBlocking(
+                            transferId = tid,
+                            fromPeer = "$peerName (BT)",
+                            peerTrusted = true,
+                            medium = "Bluetooth",
+                            fileName = fname,
+                            relPath = rel,
+                            fileSize = sz
+                        )
+                        if (!allowed) {
+                            writeFrame(
+                                out,
+                                JSONObject().put(
+                                    "QuickSendAccept",
+                                    JSONObject().put("transfer_id", tid).put("accepted", false)
+                                )
+                            )
+                            continue
+                        }
                         stagingDir.mkdirs()
                         val dest = File(stagingDir, "${System.nanoTime()}_$fname")
                         val fos = FileOutputStream(dest)

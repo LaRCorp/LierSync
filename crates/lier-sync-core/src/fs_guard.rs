@@ -192,7 +192,8 @@ where
     }
     let workers = parallel_worker_count().min(items.len());
     let next_idx = AtomicUsize::new(0);
-    let results: Vec<Mutex<Option<Result<R>>>> = (0..items.len()).map(|_| Mutex::new(None)).collect();
+    let results: Vec<Mutex<Option<Result<R>>>> =
+        (0..items.len()).map(|_| Mutex::new(None)).collect();
 
     std::thread::scope(|scope| {
         for _ in 0..workers {
@@ -213,11 +214,10 @@ where
 
     let mut out = Vec::with_capacity(items.len());
     for slot in results {
-        let res = slot
-            .into_inner()
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| Err(crate::error::LierError::Protocol("Worker panicked".into())))?;
+        let res =
+            slot.into_inner().ok().flatten().unwrap_or_else(|| {
+                Err(crate::error::LierError::Protocol("Worker panicked".into()))
+            })?;
         out.push(res);
     }
     Ok(out)

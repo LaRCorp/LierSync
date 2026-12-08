@@ -655,7 +655,11 @@ pub fn view<'a>(app: &'a LierSyncApp, p: LierPalette) -> Element<'a, Message> {
         })
         .width(120),
         text_input(
-            tr(l, "Поиск (!слово исключить)...", "Search (!word exclude)..."),
+            tr(
+                l,
+                "Поиск (!слово исключить)...",
+                "Search (!word exclude)..."
+            ),
             &app.folder_sync_search,
         )
         .on_input(Message::FolderSyncSearchChanged)
@@ -697,9 +701,13 @@ pub fn view<'a>(app: &'a LierSyncApp, p: LierPalette) -> Element<'a, Message> {
             ))
             .size(12)
             .color(status_accent(DiffStatus::Identical, SyncAction::Skip, p)),
-            text(format!("{}: {}", tr(l, "Конфл.", "Conflicts"), counts.conflicts))
-                .size(12)
-                .color(status_accent(DiffStatus::Conflict, SyncAction::Skip, p)),
+            text(format!(
+                "{}: {}",
+                tr(l, "Конфл.", "Conflicts"),
+                counts.conflicts
+            ))
+            .size(12)
+            .color(status_accent(DiffStatus::Conflict, SyncAction::Skip, p)),
             Space::new().width(Fill),
             text(format!(
                 "{}: {}",
@@ -749,18 +757,12 @@ pub fn view<'a>(app: &'a LierSyncApp, p: LierPalette) -> Element<'a, Message> {
                 FolderSyncCategory::NewerRight,
                 tr(l, "Новее справа ←", "Newer R ←"),
             ),
-            (
-                FolderSyncCategory::Moved,
-                tr(l, "Перенос =>", "Moved =>"),
-            ),
+            (FolderSyncCategory::Moved, tr(l, "Перенос =>", "Moved =>")),
             (
                 FolderSyncCategory::Conflicts,
                 tr(l, "Конфликты", "Conflicts"),
             ),
-            (
-                FolderSyncCategory::Deletes,
-                tr(l, "Удаления", "Deletes"),
-            ),
+            (FolderSyncCategory::Deletes, tr(l, "Удаления", "Deletes")),
         ];
         for (cat, label) in categories {
             let total_in_cat = res
@@ -780,9 +782,9 @@ pub fn view<'a>(app: &'a LierSyncApp, p: LierPalette) -> Element<'a, Message> {
                         .label(format!("{label} ({active_in_cat}/{total_in_cat})"))
                         .size(14.0)
                         .text_size(11.0)
-                        .on_toggle_maybe((!busy).then_some(move |v| {
-                            Message::FolderSyncToggleCategory(cat, v)
-                        })),
+                        .on_toggle_maybe(
+                            (!busy).then_some(move |v| Message::FolderSyncToggleCategory(cat, v)),
+                        ),
                 );
             }
         }
@@ -795,7 +797,11 @@ pub fn view<'a>(app: &'a LierSyncApp, p: LierPalette) -> Element<'a, Message> {
             .count();
         let filtered_master_checked = filtered_total > 0 && filtered_active > 0;
         let sel_count = app.folder_sync_selected.len();
-        let target_count = if sel_count > 0 { sel_count } else { filtered_total };
+        let target_count = if sel_count > 0 {
+            sel_count
+        } else {
+            filtered_total
+        };
         let target_tag = if sel_count > 0 {
             format!("{} ({sel_count})", tr(l, "выделен.", "selected"))
         } else {
@@ -810,9 +816,10 @@ pub fn view<'a>(app: &'a LierSyncApp, p: LierPalette) -> Element<'a, Message> {
                 ))
                 .size(14.0)
                 .text_size(11.0)
-                .on_toggle_maybe((!busy && filtered_total > 0).then_some(|v| {
-                    Message::FolderSyncToggleFilteredEnabled(v)
-                })),
+                .on_toggle_maybe(
+                    (!busy && filtered_total > 0)
+                        .then_some(|v| { Message::FolderSyncToggleFilteredEnabled(v) })
+                ),
             button(
                 text(if sel_count > 0 {
                     format!("{} ({sel_count})", tr(l, "Снять выд.", "Clear sel."))
@@ -821,13 +828,16 @@ pub fn view<'a>(app: &'a LierSyncApp, p: LierPalette) -> Element<'a, Message> {
                 })
                 .size(11),
             )
-            .on_press_maybe((!busy && filtered_total > 0).then_some(
-                Message::FolderSyncSelectAllFiltered(sel_count == 0)
-            ))
+            .on_press_maybe(
+                (!busy && filtered_total > 0)
+                    .then_some(Message::FolderSyncSelectAllFiltered(sel_count == 0))
+            )
             .padding([3, 7])
             .style(secondary_btn_style),
             Space::new().width(Fill),
-            text(format!("{}:", target_tag)).size(11).color(p.text_muted),
+            text(format!("{}:", target_tag))
+                .size(11)
+                .color(p.text_muted),
         ]
         .spacing(6)
         .align_y(Alignment::Center);
@@ -836,27 +846,26 @@ pub fn view<'a>(app: &'a LierSyncApp, p: LierPalette) -> Element<'a, Message> {
         batch_bar = batch_bar
             .push(
                 button(text(tr(l, "→ Вправо", "→ Right")).size(11))
-                    .on_press_maybe(
-                        batch_can_run
-                            .then_some(Message::FolderSyncBatchAction(FolderSyncBatchOp::CopyLeftToRight)),
-                    )
+                    .on_press_maybe(batch_can_run.then_some(Message::FolderSyncBatchAction(
+                        FolderSyncBatchOp::CopyLeftToRight,
+                    )))
                     .padding([3, 7])
                     .style(secondary_btn_style),
             )
             .push(
                 button(text(tr(l, "← Влево", "← Left")).size(11))
-                    .on_press_maybe(
-                        batch_can_run
-                            .then_some(Message::FolderSyncBatchAction(FolderSyncBatchOp::CopyRightToLeft)),
-                    )
+                    .on_press_maybe(batch_can_run.then_some(Message::FolderSyncBatchAction(
+                        FolderSyncBatchOp::CopyRightToLeft,
+                    )))
                     .padding([3, 7])
                     .style(secondary_btn_style),
             )
             .push(
                 button(text(tr(l, "=> Перенос", "=> Move")).size(11))
                     .on_press_maybe(
-                        batch_can_run
-                            .then_some(Message::FolderSyncBatchAction(FolderSyncBatchOp::MoveRight)),
+                        batch_can_run.then_some(Message::FolderSyncBatchAction(
+                            FolderSyncBatchOp::MoveRight,
+                        )),
                     )
                     .padding([3, 7])
                     .style(secondary_btn_style),
@@ -881,28 +890,25 @@ pub fn view<'a>(app: &'a LierSyncApp, p: LierPalette) -> Element<'a, Message> {
             )
             .push(
                 button(text(tr(l, "🗑 Удал. Л", "🗑 Del L")).size(11))
-                    .on_press_maybe(
-                        batch_can_run
-                            .then_some(Message::FolderSyncBatchAction(FolderSyncBatchOp::DeleteLeft)),
-                    )
+                    .on_press_maybe(batch_can_run.then_some(Message::FolderSyncBatchAction(
+                        FolderSyncBatchOp::DeleteLeft,
+                    )))
                     .padding([3, 7])
                     .style(crimson_btn_style),
             )
             .push(
                 button(text(tr(l, "🗑 Удал. П", "🗑 Del R")).size(11))
-                    .on_press_maybe(
-                        batch_can_run
-                            .then_some(Message::FolderSyncBatchAction(FolderSyncBatchOp::DeleteRight)),
-                    )
+                    .on_press_maybe(batch_can_run.then_some(Message::FolderSyncBatchAction(
+                        FolderSyncBatchOp::DeleteRight,
+                    )))
                     .padding([3, 7])
                     .style(crimson_btn_style),
             )
             .push(
                 button(text(tr(l, "↺ Пресет", "↺ Preset")).size(11))
-                    .on_press_maybe(
-                        batch_can_run
-                            .then_some(Message::FolderSyncBatchAction(FolderSyncBatchOp::RestorePreset)),
-                    )
+                    .on_press_maybe(batch_can_run.then_some(Message::FolderSyncBatchAction(
+                        FolderSyncBatchOp::RestorePreset,
+                    )))
                     .padding([3, 7])
                     .style(secondary_btn_style),
             );
@@ -984,11 +990,11 @@ pub fn view<'a>(app: &'a LierSyncApp, p: LierPalette) -> Element<'a, Message> {
                 let is_enabled = item.action != SyncAction::Skip;
                 let badge_label = action_badge_text(item, l);
 
-                let row_check = checkbox(is_enabled)
-                    .size(15.0)
-                    .on_toggle_maybe((!busy && item.status != DiffStatus::Identical).then_some(
-                        move |v| Message::FolderSyncToggleItemEnabled(rel_for_check.clone(), v),
-                    ));
+                let row_check = checkbox(is_enabled).size(15.0).on_toggle_maybe(
+                    (!busy && item.status != DiffStatus::Identical).then_some(move |v| {
+                        Message::FolderSyncToggleItemEnabled(rel_for_check.clone(), v)
+                    }),
+                );
 
                 let sides_btn = button(
                     row![
@@ -1004,7 +1010,9 @@ pub fn view<'a>(app: &'a LierSyncApp, p: LierPalette) -> Element<'a, Message> {
                     .spacing(12)
                     .align_y(Alignment::Center),
                 )
-                .on_press_maybe((!busy).then_some(Message::FolderSyncToggleRowSelect(rel_for_select)))
+                .on_press_maybe(
+                    (!busy).then_some(Message::FolderSyncToggleRowSelect(rel_for_select)),
+                )
                 .padding([2, 4])
                 .width(Fill)
                 .style(row_select_btn_style);
@@ -1056,8 +1064,12 @@ pub fn view<'a>(app: &'a LierSyncApp, p: LierPalette) -> Element<'a, Message> {
                                 .on_press(Message::FolderSyncShowMoreRows)
                                 .style(secondary_btn_style),
                             button(
-                                text(format!("{} ({})", tr(l, "Показать все", "Show all"), filtered.len()))
-                                    .size(11),
+                                text(format!(
+                                    "{} ({})",
+                                    tr(l, "Показать все", "Show all"),
+                                    filtered.len()
+                                ))
+                                .size(11),
                             )
                             .on_press(Message::FolderSyncShowAllRows)
                             .style(secondary_btn_style),
@@ -1138,7 +1150,10 @@ pub fn view<'a>(app: &'a LierSyncApp, p: LierPalette) -> Element<'a, Message> {
             .and_then(|t| {
                 let s = t.elapsed().as_secs_f64();
                 if s > 0.25 && prog.bytes_done > 0 {
-                    Some(format!("{}/s", format_bytes((prog.bytes_done as f64 / s) as u64, l)))
+                    Some(format!(
+                        "{}/s",
+                        format_bytes((prog.bytes_done as f64 / s) as u64, l)
+                    ))
                 } else {
                     None
                 }
@@ -1285,7 +1300,11 @@ pub fn view<'a>(app: &'a LierSyncApp, p: LierPalette) -> Element<'a, Message> {
                         icon(ICON_SYNC, 14.0),
                         text(format!(
                             "{}: {} ({} {})",
-                            tr(l, "Незавершённая синхронизация", "Interrupted sync available"),
+                            tr(
+                                l,
+                                "Незавершённая синхронизация",
+                                "Interrupted sync available"
+                            ),
                             cp.left_dir,
                             rem,
                             tr(l, "ост.", "left")

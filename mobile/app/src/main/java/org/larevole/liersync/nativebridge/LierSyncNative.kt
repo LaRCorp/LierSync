@@ -45,6 +45,7 @@ data class SyncPreviewDto(
     val toDownload: Int,
     val toUpload: Int,
     val conflicts: Int,
+    val legacyCount: Int = 0,
     val error: String? = null
 )
 
@@ -90,6 +91,16 @@ data class FolderCompareResultDto(
 )
 
 sealed interface MobileEvent {
+    data class IncomingTransferRequest(
+        val transferId: String,
+        val fromPeer: String,
+        val peerTrusted: Boolean,
+        val medium: String,
+        val fileName: String,
+        val relPath: String?,
+        val fileSize: Long
+    ) : MobileEvent
+
     data class IncomingFile(
         val fromPeer: String,
         val fileName: String,
@@ -146,8 +157,16 @@ data class SavedSyncCheckpointDto(
 )
 
 object LierSyncNative {
+    @Volatile
+    var nativeLoaded: Boolean = false
+        private set
+
     init {
-        System.loadLibrary("liersync_android")
+        val runtime = System.getProperty("java.runtime.name").orEmpty()
+        if (runtime.contains("Android", ignoreCase = true)) {
+            System.loadLibrary("liersync_android")
+            nativeLoaded = true
+        }
     }
 
     external fun initNode(appFilesDir: String, receiveDir: String, deviceName: String): String
@@ -195,6 +214,39 @@ object LierSyncNative {
     external fun getSavedSyncCheckpointJson(): String
     external fun resumeSavedFolderSyncJson(): String
     external fun discardSavedSyncCheckpoint()
+    external fun respondIncomingTransfer(transferId: String, accepted: Boolean)
+    external fun sendQuickModeJson(
+        mode: String,
+        target: String,
+        ftpConfigJson: String,
+        pathsJson: String
+    ): String
+    external fun pullQuickModeJson(
+        mode: String,
+        target: String,
+        ftpConfigJson: String,
+        receiveDir: String
+    ): String
+    external fun compareSharedFolderEndpointJson(
+        mode: String,
+        folderId: String,
+        dirPath: String,
+        target: String,
+        ftpConfigJson: String,
+        directionCode: String,
+        conflictPolicy: String,
+        legacyPolicy: String
+    ): String
+    external fun syncSharedFolderEndpointJson(
+        mode: String,
+        folderId: String,
+        dirPath: String,
+        target: String,
+        ftpConfigJson: String,
+        directionCode: String,
+        conflictPolicy: String,
+        legacyPolicy: String
+    ): String
 
     fun parseNodeInfo(raw: String): NodeInfo? = runCatching {
         val obj = JSONObject(raw)
@@ -248,6 +300,17 @@ object LierSyncNative {
             for (i in 0 until arr.length()) {
                 val o = arr.getJSONObject(i)
                 when (o.optString("kind")) {
+                    "IncomingTransferRequest" -> add(
+                        MobileEvent.IncomingTransferRequest(
+                            transferId = o.optString("transfer_id"),
+                            fromPeer = o.optString("from_peer"),
+                            peerTrusted = o.optBoolean("peer_trusted", false),
+                            medium = o.optString("medium", "P2P"),
+                            fileName = o.optString("file_name"),
+                            relPath = o.optString("rel_path").takeIf { it.isNotBlank() && it != "null" },
+                            fileSize = o.optLong("file_size")
+                        )
+                    )
                     "IncomingFile" -> add(
                         MobileEvent.IncomingFile(
                             fromPeer = o.optString("from_peer"),
@@ -307,15 +370,16 @@ object LierSyncNative {
     fun parsePreview(raw: String): SyncPreviewDto = runCatching {
         val o = JSONObject(raw)
         if (o.has("error")) {
-            SyncPreviewDto(0, 0, 0, o.optString("error"))
+            SyncPreviewDto(0, 0, 0, 0, o.optString("error"))
         } else {
             SyncPreviewDto(
                 toDownload = o.optJSONArray("to_download")?.length() ?: 0,
                 toUpload = o.optJSONArray("to_upload")?.length() ?: 0,
-                conflicts = o.optJSONArray("conflicts")?.length() ?: 0
+                conflicts = o.optJSONArray("conflicts")?.length() ?: 0,
+                legacyCount = o.optInt("legacy_count", 0)
             )
         }
-    }.getOrElse { SyncPreviewDto(0, 0, 0, it.message) }
+    }.getOrElse { SyncPreviewDto(0, 0, 0, 0, it.message) }
 
     fun parseFtpStatus(raw: String): FtpServerStatusDto = runCatching {
         val o = JSONObject(raw)

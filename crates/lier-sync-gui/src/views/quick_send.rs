@@ -1,19 +1,23 @@
 // LierSync — Copyright (C) 2026 LaRevole (LaRCorp) — GPL-3.0-only
 
 use crate::assets::{
-    ICON_ARROW_DOWN, ICON_ARROW_UP, ICON_CLOSE, ICON_FILE, ICON_FOLDER, ICON_SEARCH, ICON_SEND,
-    ICON_TRASH, icon,
+    ICON_ARROW_DOWN, ICON_ARROW_UP, ICON_CLOSE, ICON_FILE, ICON_FOLDER, ICON_SEND, ICON_TRASH, icon,
 };
 use crate::format::{
     HistoryFilter, filter_transfer_history, format_bytes, format_eta, format_speed,
 };
-use crate::i18n::tr;
-use crate::state::{LierSyncApp, Message};
+use crate::i18n::{IncomingPolicyChoice, incoming_policy_choices, tr};
+use crate::state::{LierSyncApp, Message, QuickSendTargetMode, TargetContext};
 use crate::theme::{
     LierPalette, crimson_btn_style, secondary_btn_style, surface_card_style, teal_btn_style,
 };
+use crate::views::target_picker::{
+    bluetooth_endpoint_view, ftp_endpoint_view, local_endpoint_view, mtp_endpoint_view,
+    peer_endpoint_view,
+};
 use iced::widget::{
-    Space, button, column, container, progress_bar, row, scrollable, text, text_input,
+    Space, button, checkbox, column, container, pick_list, progress_bar, row, scrollable, text,
+    text_input,
 };
 use iced::{Alignment, Element, Fill};
 use lier_sync_core::TransferDirection;
@@ -21,88 +25,93 @@ use std::path::PathBuf;
 
 pub fn view<'a>(app: &'a LierSyncApp, p: LierPalette) -> Element<'a, Message> {
     let l = app.language;
-    let trusted = app.security.snapshot().trusted_peers;
+    let mode_btn = |mode: QuickSendTargetMode, label: &'a str| {
+        button(text(label).size(12))
+            .on_press_maybe((!app.transfer_active).then_some(Message::QuickSendModeChanged(mode)))
+            .style(if app.qs_target_mode == mode {
+                teal_btn_style
+            } else {
+                secondary_btn_style
+            })
+    };
 
-    let mut peers_col = column![
+    let target_body: Element<'a, Message> = match app.qs_target_mode {
+        QuickSendTargetMode::Peer => {
+            peer_endpoint_view(app, p, TargetContext::QuickSend, &app.qs_draft, false, true)
+        }
+        QuickSendTargetMode::Bluetooth => bluetooth_endpoint_view(app, p),
+        QuickSendTargetMode::Ftp => {
+            ftp_endpoint_view(app, p, TargetContext::QuickSend, &app.qs_draft)
+        }
+        QuickSendTargetMode::Mtp => {
+            mtp_endpoint_view(app, p, TargetContext::QuickSend, &app.qs_draft)
+        }
+        QuickSendTargetMode::Local => local_endpoint_view(
+            app,
+            p,
+            TargetContext::QuickSend,
+            &app.qs_draft,
+            "Папка назначения / источник:",
+            "Target / source folder:",
+        ),
+    };
+
+    let incoming_opts = incoming_policy_choices(l);
+    let consent_row = row![
+        text(tr(l, "Приём входящих:", "Incoming files:"))
+            .size(12)
+            .color(p.text_muted),
+        pick_list(
+            incoming_opts,
+            Some(IncomingPolicyChoice(app.incoming_policy, l)),
+            |c| Message::SelectIncomingPolicy(c.0),
+        )
+        .width(205),
+        Space::new().width(10),
+        checkbox(app.confirm_outgoing_send)
+            .label(tr(
+                l,
+                "Подтверждать перед отправкой",
+                "Confirm before sending",
+            ))
+            .on_toggle(Message::ToggleConfirmOutgoing),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+
+    let peers_col = column![
         row![
-            text(tr(l, "1. Получатель", "1. Recipient")).size(15),
+            text(tr(
+                l,
+                "1. Получатель и способ передачи",
+                "1. Recipient & Transfer Channel"
+            ))
+            .size(15),
             Space::new().width(Fill),
             text(app.active_recipient_label())
                 .size(12)
                 .color(p.accent_teal),
         ]
         .align_y(Alignment::Center),
-    ]
-    .spacing(6);
-
-    if app.peers.is_empty() {
-        peers_col = peers_col.push(
-            text(tr(
-                l,
-                "Устройства в сети появятся автоматически. Либо введите адрес с другого устройства («Мой адрес»).",
-                "Devices on your network appear automatically, or enter the address shown on the other device.",
-            ))
-            .size(12)
-            .color(p.text_muted),
-        );
-    } else {
-        let mut peer_row = row![].spacing(8).align_y(Alignment::Center);
-        for (i, peer) in app.peers.iter().enumerate() {
-            let selected = app.selected_peer_idx == Some(i);
-            let is_trusted = trusted
-                .iter()
-                .any(|tp| tp.device_id == peer.device_id || tp.device_name == peer.device_name);
-            let trust_badge = if is_trusted {
-                tr(l, " · Доверенный", " · Trusted")
-            } else {
-                ""
-            };
-            let ping_badge = app
-                .peer_latencies
-                .get(&peer.addr)
-                .map(|ms| format!(" · {ms} {}", tr(l, "мс", "ms")))
-                .unwrap_or_default();
-            let label = format!(
-                "● {} ({}) — {}{trust_badge}{ping_badge}",
-                peer.device_name, peer.os, peer.addr
-            );
-            let btn = button(text(label).size(12))
-                .on_press(Message::SelectPeer(i))
-                .style(if selected {
-                    teal_btn_style
-                } else {
-                    secondary_btn_style
-                });
-            peer_row = peer_row.push(btn);
-        }
-        peers_col = peers_col.push(scrollable(peer_row).direction(
-            scrollable::Direction::Horizontal(scrollable::Scrollbar::default()),
-        ));
-    }
-
-    peers_col = peers_col.push(
         row![
-            text(tr(l, "IP:порт:", "IP:port:"))
-                .size(13)
-                .color(p.text_muted),
-            text_input("192.168.43.1:47789", &app.manual_addr)
-                .on_input(Message::ManualAddrChanged)
-                .width(200),
-            button(
-                row![
-                    icon(ICON_SEARCH, 14.0),
-                    text(tr(l, "Проверить", "Ping")).size(12)
-                ]
-                .spacing(5)
-                .align_y(Alignment::Center)
-            )
-            .on_press(Message::PingTarget)
-            .style(secondary_btn_style),
-            text(&app.ping_status).size(12).color(p.text_muted),
+            mode_btn(QuickSendTargetMode::Peer, tr(l, "Пир (P2P)", "Peer (P2P)")),
+            mode_btn(QuickSendTargetMode::Bluetooth, "Bluetooth"),
+            mode_btn(QuickSendTargetMode::Ftp, "FTP"),
+            mode_btn(
+                QuickSendTargetMode::Mtp,
+                tr(l, "Телефон USB (MTP)", "USB Phone (MTP)")
+            ),
+            mode_btn(
+                QuickSendTargetMode::Local,
+                tr(l, "Локальная папка", "Local Folder")
+            ),
         ]
-        .spacing(8)
+        .spacing(6)
         .align_y(Alignment::Center),
-    );
+        target_body,
+        consent_row,
+    ]
+    .spacing(8);
 
     let peers_card = container(peers_col)
         .padding(12)
@@ -209,22 +218,42 @@ pub fn view<'a>(app: &'a LierSyncApp, p: LierPalette) -> Element<'a, Message> {
         .align_y(Alignment::Center),
     )
     .on_press_maybe(
-        (!app.transfer_active && !app.send_queue.is_empty() && app.target_addr().is_some())
+        (!app.transfer_active && !app.send_queue.is_empty() && app.quick_send_ready())
             .then_some(Message::SendBatch),
     )
     .style(teal_btn_style);
 
-    let mut progress_row = row![
-        send_btn,
+    let mut progress_row = row![send_btn].spacing(8).align_y(Alignment::Center);
+
+    if matches!(
+        app.qs_target_mode,
+        QuickSendTargetMode::Ftp | QuickSendTargetMode::Mtp | QuickSendTargetMode::Local
+    ) {
+        progress_row = progress_row.push(
+            button(
+                row![
+                    icon(ICON_ARROW_DOWN, 14.0),
+                    text(tr(l, "Получить в Загрузки", "Pull to Downloads")).size(12)
+                ]
+                .spacing(5)
+                .align_y(Alignment::Center),
+            )
+            .on_press_maybe(
+                (!app.transfer_active && app.quick_send_pull_ready())
+                    .then_some(Message::QuickSendPull),
+            )
+            .style(secondary_btn_style),
+        );
+    }
+
+    progress_row = progress_row.push(
         column![
             progress_bar(0.0..=1.0, app.send_progress),
             progress_bar(0.0..=1.0, app.file_progress).girth(4.0),
         ]
         .spacing(3)
         .width(Fill),
-    ]
-    .spacing(12)
-    .align_y(Alignment::Center);
+    );
 
     if app.transfer_active {
         let is_paused = app
@@ -264,7 +293,7 @@ pub fn view<'a>(app: &'a LierSyncApp, p: LierPalette) -> Element<'a, Message> {
     let transfer_card = container(
         column![
             actions,
-            scrollable(queue_col).height(95),
+            scrollable(queue_col).height(85),
             progress_row,
             text(telemetry).size(12).color(p.text_muted),
         ]

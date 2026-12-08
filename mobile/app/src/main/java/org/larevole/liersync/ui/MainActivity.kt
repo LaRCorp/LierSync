@@ -92,6 +92,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -104,6 +105,7 @@ import org.larevole.liersync.service.LierSyncService
 import org.larevole.liersync.service.LierSyncState
 import org.larevole.liersync.service.LogEntry
 import org.larevole.liersync.service.MobileSharedFolder
+import org.larevole.liersync.service.PendingIncomingOffer
 import org.larevole.liersync.service.tr
 import java.io.File
 
@@ -203,6 +205,15 @@ fun LierSyncMobileApp() {
     var showSettings by remember { mutableStateOf(false) }
     var showAbout by remember { mutableStateOf(false) }
     val lang by LierSyncState.language.collectAsState()
+    val pendingIncoming by LierSyncState.pendingIncoming.collectAsState()
+
+    pendingIncoming.firstOrNull()?.let { offer ->
+        IncomingApprovalDialog(
+            offer = offer,
+            pendingCount = pendingIncoming.size,
+            lang = lang
+        )
+    }
 
     if (showSettings) {
         SettingsDialog(lang = lang, onDismiss = { showSettings = false })
@@ -338,7 +349,7 @@ private fun LierTopBar(
                         border = BorderStroke(1.dp, AccentTeal.copy(alpha = 0.35f))
                     ) {
                         Text(
-                            "v1.4",
+                            "v1.5",
                             color = AccentTeal,
                             style = MaterialTheme.typography.labelSmall,
                             modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
@@ -393,6 +404,8 @@ private fun SettingsDialog(lang: String, onDismiss: () -> Unit) {
     val pairingPin by LierSyncState.pairingPin.collectAsState()
     val trustedPeers by LierSyncState.trustedPeers.collectAsState()
     val targetAddr by LierSyncState.targetAddr.collectAsState()
+    val incomingPolicy by LierSyncState.incomingPolicy.collectAsState()
+    val confirmOutgoing by LierSyncState.confirmOutgoingSend.collectAsState()
     var pairPinInput by remember { mutableStateOf("") }
     var pairStatus by remember { mutableStateOf("") }
     val settingsScope = rememberCoroutineScope()
@@ -534,6 +547,45 @@ private fun SettingsDialog(lang: String, onDismiss: () -> Unit) {
                     color = TextMain,
                     fontWeight = FontWeight.SemiBold
                 )
+                Text(
+                    tr(lang, "Приём входящих файлов:", "Incoming files consent:"),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = TextMuted
+                )
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf(
+                        "ask_always" to tr(lang, "Спрашивать", "Ask always"),
+                        "trusted_only" to tr(lang, "Доверенные", "Trusted only"),
+                        "auto_accept" to tr(lang, "Автоприём", "Auto-accept")
+                    ).forEach { (code, label) ->
+                        FilterChip(
+                            selected = incomingPolicy == code,
+                            onClick = { LierSyncState.setIncomingPolicy(code) },
+                            label = { Text(label) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = AccentTeal,
+                                selectedLabelColor = BgBase
+                            )
+                        )
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        tr(lang, "Подтверждать перед отправкой", "Confirm before sending"),
+                        color = TextMain,
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Switch(
+                        checked = confirmOutgoing,
+                        onCheckedChange = { LierSyncState.setConfirmOutgoingSend(it) },
+                        colors = SwitchDefaults.colors(checkedTrackColor = AccentTeal, checkedThumbColor = BgBase)
+                    )
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -714,7 +766,7 @@ private fun AboutDialog(lang: String, onDismiss: () -> Unit) {
         },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("${tr(lang, "Версия", "Version")}: 1.4", color = AccentTeal, fontWeight = FontWeight.SemiBold)
+                Text("${tr(lang, "Версия", "Version")}: 1.5", color = AccentTeal, fontWeight = FontWeight.SemiBold)
                 Text("${tr(lang, "Разработчик", "Developer")}: LaRevole (LaRCorp)", color = TextMain)
                 Text("${tr(lang, "Лицензия", "License")}: GNU GPLv3 (GPL-3.0-only)", color = TextMuted)
                 Text("${tr(lang, "Сохранение файлов", "Saved files")}: Download/LierSync", color = TextMuted)
@@ -747,20 +799,203 @@ internal fun LierCard(content: @Composable () -> Unit) {
 }
 
 @Composable
+private fun IncomingApprovalDialog(
+    offer: PendingIncomingOffer,
+    pendingCount: Int,
+    lang: String
+) {
+    val displayName = offer.relPath ?: offer.fileName
+    val sizeLabel = remember(offer.fileSize) {
+        when {
+            offer.fileSize >= 1024L * 1024L -> String.format(java.util.Locale.US, "%.2f MB", offer.fileSize / 1048576.0)
+            offer.fileSize >= 1024L -> String.format(java.util.Locale.US, "%.1f KB", offer.fileSize / 1024.0)
+            else -> "${offer.fileSize} B"
+        }
+    }
+    AlertDialog(
+        onDismissRequest = {},
+        containerColor = BgSurface,
+        title = {
+            Text(
+                "${tr(lang, "Входящий файл", "Incoming file")} (${offer.medium})",
+                color = TextMain
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    "${tr(lang, "Отправитель", "From")}: ${offer.fromPeer}",
+                    color = AccentTeal,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    if (offer.peerTrusted) {
+                        tr(lang, "✓ Доверенное устройство", "✓ Trusted device")
+                    } else {
+                        tr(lang, "⚠ Неизвестный отправитель", "⚠ Unknown sender")
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (offer.peerTrusted) AccentTeal else AccentRed
+                )
+                Text("$displayName ($sizeLabel)", color = TextMain)
+                if (pendingCount > 1) {
+                    Text(
+                        "${tr(lang, "Ещё в очереди", "More pending")}: ${pendingCount - 1}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TextMuted
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                TextButton(onClick = { LierSyncState.respondIncomingOffer(offer.transferId, true) }) {
+                    Text(tr(lang, "Принять", "Accept"), color = AccentTeal)
+                }
+                Button(
+                    onClick = { LierSyncState.respondIncomingOfferAll(offer.fromPeer, true) },
+                    colors = ButtonDefaults.buttonColors(containerColor = AccentTeal, contentColor = BgBase)
+                ) {
+                    Text(tr(lang, "Принять все", "Accept all"))
+                }
+            }
+        },
+        dismissButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                TextButton(onClick = { LierSyncState.respondIncomingOfferAll(offer.fromPeer, false) }) {
+                    Text(tr(lang, "Отклонить все", "Reject all"), color = AccentRed)
+                }
+                TextButton(onClick = { LierSyncState.respondIncomingOffer(offer.transferId, false) }) {
+                    Text(tr(lang, "Отклонить", "Reject"), color = TextMuted)
+                }
+            }
+        }
+    )
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
 fun QuickSendScreen() {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val peers by LierSyncState.peers.collectAsState()
     val targetAddr by LierSyncState.targetAddr.collectAsState()
+    val btDevices by LierSyncState.btDevices.collectAsState()
+    val selectedBtMac by LierSyncState.selectedBtMac.collectAsState()
+    val incomingPolicy by LierSyncState.incomingPolicy.collectAsState()
+    val confirmOutgoing by LierSyncState.confirmOutgoingSend.collectAsState()
     val transferHistory by LierSyncState.transferHistory.collectAsState()
     val logs by LierSyncState.logs.collectAsState()
     val pendingShare by LierSyncState.pendingShareFiles.collectAsState()
     val lang by LierSyncState.language.collectAsState()
     val sendQueue = remember { mutableStateListOf<String>() }
+    var qsMode by remember { mutableStateOf("peer") } // "peer" | "bluetooth" | "ftp" | "local"
+    var ftpHost by remember { mutableStateOf("192.168.43.1") }
+    var ftpPort by remember { mutableStateOf("2121") }
+    var ftpUser by remember { mutableStateOf("") }
+    var ftpPass by remember { mutableStateOf("") }
+    var ftpPath by remember { mutableStateOf("/") }
+    var localTargetDir by remember { mutableStateOf("") }
+    var localTargetSafUri by remember { mutableStateOf<String?>(null) }
+    var showOutgoingConfirm by remember { mutableStateOf(false) }
     var pingStatus by remember { mutableStateOf("") }
     var historySearch by remember { mutableStateOf("") }
     var historyFilter by remember { mutableStateOf("all") }
     val trustedPeers by LierSyncState.trustedPeers.collectAsState()
+
+    val localFolderPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri != null) {
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                )
+            }
+            scope.launch(Dispatchers.IO) {
+                val (resolved, safStr) = LierSyncService.resolvePickedFolder(context, uri, "qs_local")
+                withContext(Dispatchers.Main) {
+                    localTargetDir = resolved
+                    localTargetSafUri = safStr
+                }
+            }
+        }
+    }
+
+    val qsFtpJson = remember(ftpHost, ftpPort, ftpUser, ftpPass, ftpPath) {
+        JSONObject().apply {
+            put("host", ftpHost.trim())
+            put("port", ftpPort.toIntOrNull() ?: 2121)
+            put("username", ftpUser.trim())
+            put("password", ftpPass)
+            put("remote_dir", ftpPath.ifBlank { "/" })
+        }.toString()
+    }
+
+    val qsDisplayTarget = remember(qsMode, targetAddr, selectedBtMac, btDevices, ftpHost, ftpPort, ftpPath, localTargetDir) {
+        when (qsMode) {
+            "bluetooth" -> btDevices.firstOrNull { it.mac == selectedBtMac }?.let { "BT: ${it.name}" } ?: selectedBtMac
+            "ftp" -> "ftp://${ftpHost.trim()}:$ftpPort${ftpPath.ifBlank { "/" }}"
+            "local" -> localTargetDir.ifBlank { "-" }
+            else -> targetAddr
+        }
+    }
+
+    val qsReady = when (qsMode) {
+        "bluetooth" -> selectedBtMac.isNotBlank()
+        "ftp" -> ftpHost.isNotBlank() && (ftpPort.toIntOrNull() ?: 0) > 0
+        "local" -> localTargetDir.isNotBlank()
+        else -> targetAddr.isNotBlank()
+    }
+
+    val dispatchQuickSend: () -> Unit = {
+        val paths = sendQueue.toList()
+        when (qsMode) {
+            "bluetooth" -> LierSyncService.sendQuickModeAsync(context, "bluetooth", selectedBtMac, "{}", paths, qsDisplayTarget)
+            "ftp" -> LierSyncService.sendQuickModeAsync(context, "ftp", "", qsFtpJson, paths, qsDisplayTarget)
+            "local" -> {
+                LierSyncService.sendQuickModeAsync(context, "local", localTargetDir, "{}", paths, qsDisplayTarget)
+                localTargetSafUri?.let { uriStr ->
+                    scope.launch(Dispatchers.IO) {
+                        kotlinx.coroutines.delay(800L)
+                        LierSyncService.mirrorLocalToSaf(context, File(localTargetDir), Uri.parse(uriStr))
+                    }
+                }
+            }
+            else -> LierSyncService.sendQuickModeAsync(context, "peer", targetAddr, "{}", paths, qsDisplayTarget)
+        }
+    }
+
+    if (showOutgoingConfirm) {
+        AlertDialog(
+            onDismissRequest = { showOutgoingConfirm = false },
+            containerColor = BgSurface,
+            title = { Text(tr(lang, "Подтвердите отправку", "Confirm Outgoing Send"), color = TextMain) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("${tr(lang, "Файлов в очереди", "Queued files")}: ${sendQueue.size}", color = TextMain)
+                    Text("${tr(lang, "Получатель", "Target")}: $qsDisplayTarget", color = AccentTeal)
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showOutgoingConfirm = false
+                        dispatchQuickSend()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = AccentTeal, contentColor = BgBase)
+                ) {
+                    Text(tr(lang, "Отправить", "Send now"))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showOutgoingConfirm = false }) {
+                    Text(tr(lang, "Отмена", "Cancel"), color = TextMuted)
+                }
+            }
+        )
+    }
 
     LaunchedEffect(pendingShare) {
         if (pendingShare.isNotEmpty()) {
@@ -804,72 +1039,232 @@ fun QuickSendScreen() {
     ) {
         item(key = "qs_recipient", contentType = "qs_card") {
             LierCard {
-                Text(tr(lang, "1. Получатель", "1. Recipient"), fontWeight = FontWeight.SemiBold, color = TextMain)
-                if (peers.isEmpty()) {
-                    Text(
-                        tr(
-                            lang,
-                            "Устройства в сети появятся автоматически, либо введите адрес с ПК.",
-                            "Devices on your network appear automatically, or enter the PC address."
-                        ),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = TextMuted
-                    )
-                } else {
-                    peers.forEach { peer ->
-                        val isSelected = peer.addr == targetAddr
-                        val isTrusted = trustedPeers.any { it.deviceId == peer.deviceId || it.deviceName == peer.deviceName }
-                        val trustLabel = if (isTrusted) tr(lang, " · Доверенный", " · Trusted") else ""
-                        OutlinedButton(
-                            onClick = { LierSyncState.setTargetAddr(peer.addr) },
+                Text(
+                    tr(lang, "1. Получатель и способ передачи", "1. Recipient & Transfer Channel"),
+                    fontWeight = FontWeight.SemiBold,
+                    color = TextMain
+                )
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf(
+                        "peer" to tr(lang, "Пир (P2P)", "Peer (P2P)"),
+                        "bluetooth" to "Bluetooth",
+                        "ftp" to "FTP",
+                        "local" to tr(lang, "Локальная", "Local")
+                    ).forEach { (m, label) ->
+                        FilterChip(
+                            selected = qsMode == m,
+                            onClick = {
+                                qsMode = m
+                                if (m == "bluetooth") {
+                                    LierSyncState.setBtDevices(BluetoothSyncManager.listPairedDevices(context))
+                                }
+                            },
+                            label = { Text(label) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = AccentTeal,
+                                selectedLabelColor = BgBase
+                            )
+                        )
+                    }
+                }
+                when (qsMode) {
+                    "bluetooth" -> {
+                        Row(
                             modifier = Modifier.fillMaxWidth(),
-                            border = if (isSelected) TealBorder else CardBorder
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            if (isSelected) {
-                                Icon(
-                                    Icons.Rounded.CheckCircle,
-                                    contentDescription = null,
-                                    tint = AccentTeal,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                                Spacer(Modifier.width(6.dp))
+                            Text("Bluetooth RFCOMM SPP", color = TextMain, style = MaterialTheme.typography.bodySmall)
+                            TextButton(onClick = { LierSyncState.setBtDevices(BluetoothSyncManager.listPairedDevices(context)) }) {
+                                Text(tr(lang, "Обновить", "Refresh"), color = AccentTeal)
                             }
+                        }
+                        if (btDevices.isEmpty()) {
                             Text(
-                                "● ${peer.deviceName} (${peer.os}) — ${peer.addr}$trustLabel",
-                                color = if (isSelected) AccentTeal else TextMain
+                                tr(lang, "Сопряжённых Bluetooth-устройств не найдено.", "No paired Bluetooth devices found."),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = TextMuted
+                            )
+                        } else {
+                            btDevices.forEach { dev ->
+                                val selected = dev.mac == selectedBtMac
+                                OutlinedButton(
+                                    onClick = { LierSyncState.selectBtMac(dev.mac) },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    border = if (selected) TealBorder else CardBorder
+                                ) {
+                                    Text("${dev.name} — ${dev.mac}", color = if (selected) AccentTeal else TextMain)
+                                }
+                            }
+                        }
+                    }
+                    "ftp" -> Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            OutlinedTextField(
+                                value = ftpHost,
+                                onValueChange = { ftpHost = it },
+                                label = { Text("FTP IP / Host") },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f)
+                            )
+                            OutlinedTextField(
+                                value = ftpPort,
+                                onValueChange = { ftpPort = it.filter { c -> c.isDigit() }.take(5) },
+                                label = { Text(tr(lang, "Порт", "Port")) },
+                                singleLine = true,
+                                modifier = Modifier.width(86.dp)
                             )
                         }
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            OutlinedTextField(
+                                value = ftpUser,
+                                onValueChange = { ftpUser = it },
+                                label = { Text(tr(lang, "Логин", "User")) },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f)
+                            )
+                            OutlinedTextField(
+                                value = ftpPass,
+                                onValueChange = { ftpPass = it },
+                                label = { Text(tr(lang, "Пароль", "Password")) },
+                                visualTransformation = PasswordVisualTransformation(),
+                                singleLine = true,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                        OutlinedTextField(
+                            value = ftpPath,
+                            onValueChange = { ftpPath = it },
+                            label = { Text(tr(lang, "Путь на FTP (/Download)", "FTP Path (/)")) },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    "local" -> Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = localTargetDir,
+                            onValueChange = {
+                                localTargetDir = it
+                                localTargetSafUri = null
+                            },
+                            label = { Text(tr(lang, "Папка назначения / источник", "Target / source folder")) },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        OutlinedButton(onClick = { localFolderPicker.launch(null) }) {
+                            Icon(LierIcons.Folder, contentDescription = null, modifier = Modifier.size(16.dp))
+                        }
+                    }
+                    else -> {
+                        if (peers.isEmpty()) {
+                            Text(
+                                tr(
+                                    lang,
+                                    "Устройства в сети появятся автоматически, либо введите адрес с ПК.",
+                                    "Devices on your network appear automatically, or enter the PC address."
+                                ),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = TextMuted
+                            )
+                        } else {
+                            peers.forEach { peer ->
+                                val isSelected = peer.addr == targetAddr
+                                val isTrusted = trustedPeers.any { it.deviceId == peer.deviceId || it.deviceName == peer.deviceName }
+                                val trustLabel = if (isTrusted) tr(lang, " · Доверенный", " · Trusted") else ""
+                                OutlinedButton(
+                                    onClick = { LierSyncState.setTargetAddr(peer.addr) },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    border = if (isSelected) TealBorder else CardBorder
+                                ) {
+                                    if (isSelected) {
+                                        Icon(
+                                            Icons.Rounded.CheckCircle,
+                                            contentDescription = null,
+                                            tint = AccentTeal,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Spacer(Modifier.width(6.dp))
+                                    }
+                                    Text(
+                                        "● ${peer.deviceName} (${peer.os}) — ${peer.addr}$trustLabel",
+                                        color = if (isSelected) AccentTeal else TextMain
+                                    )
+                                }
+                            }
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedTextField(
+                                value = targetAddr,
+                                onValueChange = { LierSyncState.setTargetAddr(it) },
+                                label = { Text(tr(lang, "IP:порт получателя", "Recipient IP:port")) },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f)
+                            )
+                            OutlinedButton(onClick = {
+                                pingStatus = tr(lang, "Проверка...", "Checking...")
+                                scope.launch(Dispatchers.IO) {
+                                    val raw = LierSyncNative.pingPeerJson(targetAddr)
+                                    val obj = runCatching { JSONObject(raw) }.getOrNull()
+                                    pingStatus = if (obj?.optBoolean("ok") == true) {
+                                        "${obj.optString("device_name")} · ${obj.optLong("latency_ms")} ${tr(lang, "мс", "ms")}"
+                                    } else {
+                                        obj?.optString("error") ?: raw
+                                    }
+                                }
+                            }) {
+                                Icon(Icons.Rounded.Search, contentDescription = null, modifier = Modifier.size(16.dp))
+                            }
+                        }
+                        if (pingStatus.isNotEmpty()) {
+                            Text("${tr(lang, "Связь", "Link")}: $pingStatus", style = MaterialTheme.typography.bodySmall, color = AccentTeal)
+                        }
+                    }
+                }
+                Text(
+                    tr(lang, "Согласие на приём входящих:", "Incoming consent:"),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TextMuted
+                )
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf(
+                        "ask_always" to tr(lang, "Спрашивать", "Ask"),
+                        "trusted_only" to tr(lang, "Доверенные", "Trusted"),
+                        "auto_accept" to tr(lang, "Авто", "Auto")
+                    ).forEach { (code, label) ->
+                        FilterChip(
+                            selected = incomingPolicy == code,
+                            onClick = { LierSyncState.setIncomingPolicy(code) },
+                            label = { Text(label) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = AccentTeal,
+                                selectedLabelColor = BgBase
+                            )
+                        )
                     }
                 }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    OutlinedTextField(
-                        value = targetAddr,
-                        onValueChange = { LierSyncState.setTargetAddr(it) },
-                        label = { Text(tr(lang, "IP:порт получателя", "Recipient IP:port")) },
-                        singleLine = true,
-                        modifier = Modifier.weight(1f)
+                    Text(
+                        tr(lang, "Подтверждать отправку", "Confirm before sending"),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextMain
                     )
-                    OutlinedButton(onClick = {
-                        pingStatus = tr(lang, "Проверка...", "Checking...")
-                        scope.launch(Dispatchers.IO) {
-                            val raw = LierSyncNative.pingPeerJson(targetAddr)
-                            val obj = runCatching { JSONObject(raw) }.getOrNull()
-                            pingStatus = if (obj?.optBoolean("ok") == true) {
-                                "${obj.optString("device_name")} · ${obj.optLong("latency_ms")} ${tr(lang, "мс", "ms")}"
-                            } else {
-                                obj?.optString("error") ?: raw
-                            }
-                        }
-                    }) {
-                        Icon(Icons.Rounded.Search, contentDescription = null, modifier = Modifier.size(16.dp))
-                    }
-                }
-                if (pingStatus.isNotEmpty()) {
-                    Text("${tr(lang, "Связь", "Link")}: $pingStatus", style = MaterialTheme.typography.bodySmall, color = AccentTeal)
+                    Switch(
+                        checked = confirmOutgoing,
+                        onCheckedChange = { LierSyncState.setConfirmOutgoingSend(it) },
+                        colors = SwitchDefaults.colors(checkedTrackColor = AccentTeal, checkedThumbColor = BgBase)
+                    )
                 }
             }
         }
@@ -917,14 +1312,37 @@ fun QuickSendScreen() {
                     }
                 }
                 Button(
-                    onClick = { LierSyncService.sendBatchAsync(sendQueue.toList(), targetAddr) },
-                    enabled = sendQueue.isNotEmpty() && targetAddr.isNotBlank(),
+                    onClick = {
+                        if (confirmOutgoing) {
+                            showOutgoingConfirm = true
+                        } else {
+                            dispatchQuickSend()
+                        }
+                    },
+                    enabled = sendQueue.isNotEmpty() && qsReady,
                     modifier = Modifier.fillMaxWidth(),
                     colors = ButtonDefaults.buttonColors(containerColor = AccentTeal, contentColor = BgBase)
                 ) {
                     Icon(LierIcons.Send, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
                     Text("${tr(lang, "Отправить всё", "Send all")} (${sendQueue.size})", fontWeight = FontWeight.SemiBold)
+                }
+                if (qsMode == "ftp" || qsMode == "local") {
+                    OutlinedButton(
+                        onClick = {
+                            when (qsMode) {
+                                "ftp" -> LierSyncService.pullQuickModeAsync(context, "ftp", "", qsFtpJson, qsDisplayTarget)
+                                "local" -> LierSyncService.pullQuickModeAsync(context, "local", localTargetDir, "{}", qsDisplayTarget)
+                            }
+                        },
+                        enabled = qsReady,
+                        border = TealBorder,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(LierIcons.ArrowDown, contentDescription = null, tint = AccentTeal, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(tr(lang, "Получить в Download/LierSync", "Pull to Download/LierSync"), color = AccentTeal)
+                    }
                 }
             }
         }
@@ -1032,6 +1450,7 @@ fun QuickSendScreen() {
 fun FolderSyncScreen() {
     val context = LocalContext.current
     val folders by LierSyncState.sharedFolders.collectAsState()
+    val peers by LierSyncState.peers.collectAsState()
     val targetAddr by LierSyncState.targetAddr.collectAsState()
     val lang by LierSyncState.language.collectAsState()
     var folderIdInput by remember { mutableStateOf("default") }
@@ -1039,7 +1458,38 @@ fun FolderSyncScreen() {
     var pickedTreeUri by remember { mutableStateOf<Uri?>(null) }
     var pickedTreeLabel by remember { mutableStateOf("") }
     var selectedDirCode by remember { mutableStateOf("bidirectional") }
+    var newTargetMode by remember { mutableStateOf("peer") } // "peer" | "local" | "ftp"
+    var newPeerAddr by remember(targetAddr) { mutableStateOf(targetAddr) }
+    var newLocalTargetPath by remember { mutableStateOf("") }
+    var newLocalTargetSafUri by remember { mutableStateOf<String?>(null) }
+    var newFtpHost by remember { mutableStateOf("192.168.43.1") }
+    var newFtpPort by remember { mutableStateOf("2121") }
+    var newFtpUser by remember { mutableStateOf("") }
+    var newFtpPass by remember { mutableStateOf("") }
+    var newFtpPath by remember { mutableStateOf("/") }
+    var newConflictPolicy by remember { mutableStateOf("keep_both") }
+    var newLegacyPolicy by remember { mutableStateOf("keep") }
     val scope = rememberCoroutineScope()
+
+    val rightLocalTreePicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri != null) {
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                )
+            }
+            scope.launch(Dispatchers.IO) {
+                val (resolved, safStr) = LierSyncService.resolvePickedFolder(context, uri, "${folderIdInput.ifBlank { "default" }}_target")
+                withContext(Dispatchers.Main) {
+                    newLocalTargetPath = resolved
+                    newLocalTargetSafUri = safStr
+                }
+            }
+        }
+    }
 
     val folderTreePicker = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocumentTree()
@@ -1153,6 +1603,131 @@ fun FolderSyncScreen() {
                         )
                     }
                 }
+                Text(tr(lang, "Способ подключения:", "Connection mode:"), style = MaterialTheme.typography.labelMedium, color = TextMuted)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf(
+                        "peer" to tr(lang, "Пир (P2P)", "Peer (P2P)"),
+                        "local" to tr(lang, "Локальная", "Local"),
+                        "ftp" to "FTP"
+                    ).forEach { (m, label) ->
+                        FilterChip(
+                            selected = newTargetMode == m,
+                            onClick = { newTargetMode = m },
+                            label = { Text(label) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = AccentTeal,
+                                selectedLabelColor = BgBase
+                            )
+                        )
+                    }
+                }
+                when (newTargetMode) {
+                    "local" -> Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = newLocalTargetPath,
+                            onValueChange = {
+                                newLocalTargetPath = it
+                                newLocalTargetSafUri = null
+                            },
+                            label = { Text(tr(lang, "Целевая локальная папка", "Target local folder")) },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        OutlinedButton(onClick = { rightLocalTreePicker.launch(null) }) {
+                            Icon(LierIcons.Folder, contentDescription = null, modifier = Modifier.size(16.dp))
+                        }
+                    }
+                    "ftp" -> Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            OutlinedTextField(
+                                value = newFtpHost,
+                                onValueChange = { newFtpHost = it },
+                                label = { Text("FTP IP / Host") },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f)
+                            )
+                            OutlinedTextField(
+                                value = newFtpPort,
+                                onValueChange = { newFtpPort = it.filter { c -> c.isDigit() }.take(5) },
+                                label = { Text(tr(lang, "Порт", "Port")) },
+                                singleLine = true,
+                                modifier = Modifier.width(86.dp)
+                            )
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            OutlinedTextField(
+                                value = newFtpUser,
+                                onValueChange = { newFtpUser = it },
+                                label = { Text(tr(lang, "Логин", "User")) },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f)
+                            )
+                            OutlinedTextField(
+                                value = newFtpPass,
+                                onValueChange = { newFtpPass = it },
+                                label = { Text(tr(lang, "Пароль", "Password")) },
+                                visualTransformation = PasswordVisualTransformation(),
+                                singleLine = true,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                        OutlinedTextField(
+                            value = newFtpPath,
+                            onValueChange = { newFtpPath = it },
+                            label = { Text(tr(lang, "Путь на FTP (/Music)", "FTP Path (/)")) },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    else -> Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        if (peers.isNotEmpty()) {
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                peers.forEach { p ->
+                                    FilterChip(
+                                        selected = newPeerAddr == p.addr,
+                                        onClick = { newPeerAddr = p.addr },
+                                        label = { Text("${p.deviceName} (${p.addr})") },
+                                        colors = FilterChipDefaults.filterChipColors(
+                                            selectedContainerColor = AccentTeal,
+                                            selectedLabelColor = BgBase
+                                        )
+                                    )
+                                }
+                            }
+                        }
+                        OutlinedTextField(
+                            value = newPeerAddr,
+                            onValueChange = { newPeerAddr = it },
+                            label = { Text(tr(lang, "Адрес пира (ip:47789)", "Peer address (ip:47789)")) },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                }
+                if (selectedDirCode != "bidirectional") {
+                    Text(tr(lang, "Что делать со старыми/лишними файлами:", "Old/extra files policy:"), style = MaterialTheme.typography.labelMedium, color = TextMuted)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf(
+                            "keep" to tr(lang, "Не трогать", "Keep"),
+                            "archive" to tr(lang, "В архив", "Archive"),
+                            "delete" to tr(lang, "Удалять", "Delete")
+                        ).forEach { (code, label) ->
+                            FilterChip(
+                                selected = newLegacyPolicy == code,
+                                onClick = { newLegacyPolicy = code },
+                                label = { Text(label) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = AccentTeal,
+                                    selectedLabelColor = BgBase
+                                )
+                            )
+                        }
+                    }
+                }
                 Button(
                     onClick = {
                         val mode = locationMode
@@ -1163,7 +1738,17 @@ fun FolderSyncScreen() {
                         }
                         val fid = folderIdInput.trim().ifEmpty { "default" }
                         val dirCode = selectedDirCode
-                        val remote = targetAddr
+                        val tMode = newTargetMode
+                        val remote = newPeerAddr.trim()
+                        val lTarget = newLocalTargetPath.trim()
+                        val lSaf = newLocalTargetSafUri
+                        val fHost = newFtpHost.trim()
+                        val fPort = newFtpPort.toIntOrNull() ?: 2121
+                        val fUser = newFtpUser.trim()
+                        val fPass = newFtpPass
+                        val fPath = newFtpPath.ifBlank { "/" }
+                        val cPol = newConflictPolicy
+                        val lPol = newLegacyPolicy
                         scope.launch(Dispatchers.IO) {
                             runCatching {
                                 val (resolvedPath, safUriStr) = when (mode) {
@@ -1197,13 +1782,23 @@ fun FolderSyncScreen() {
                                     autoSync = true,
                                     directionCode = dirCode,
                                     status = tr(lang, "Авто", "Auto"),
-                                    safTreeUri = safUriStr
+                                    safTreeUri = safUriStr,
+                                    targetMode = tMode,
+                                    localTargetPath = lTarget,
+                                    localTargetSafUri = lSaf,
+                                    ftpHost = fHost,
+                                    ftpPort = fPort,
+                                    ftpUser = fUser,
+                                    ftpPass = fPass,
+                                    ftpPath = fPath,
+                                    conflictPolicy = cPol,
+                                    legacyPolicy = lPol
                                 )
                                 LierSyncState.addOrUpdateFolder(
                                     newFolder.copy(status = "${tr(lang, "Авто", "Auto")} · ${newFolder.directionLabel(lang)}")
                                 )
                                 val label = if (safUriStr != null) "$resolvedPath (SAF)" else resolvedPath
-                                LierSyncState.addLog("${tr(lang, "Добавлена папка", "Added folder")} '$fid' ($label)")
+                                LierSyncState.addLog("${tr(lang, "Добавлена папка", "Added folder")} '$fid' [${newFolder.targetModeLabel(lang)}] ($label)")
                             }.onFailure { err ->
                                 LierSyncState.addLog("${tr(lang, "Ошибка добавления папки", "Add folder error")}: ${err.message}")
                             }
@@ -1230,7 +1825,12 @@ fun FolderSyncScreen() {
                         Icon(LierIcons.Folder, contentDescription = null, tint = AccentTeal, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
                         Column {
-                            Text("${folder.id} · ${folder.directionLabel(lang)}", fontWeight = FontWeight.Bold, color = TextMain)
+                            Text("${folder.id} · [${folder.targetModeLabel(lang)}] ${folder.directionLabel(lang)}", fontWeight = FontWeight.Bold, color = TextMain)
+                            Text(
+                                "${tr(lang, "Цель", "Target")}: ${folder.targetSummary()}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = AccentTeal
+                            )
                             Text(
                                 if (folder.safTreeUri != null) "${folder.dirPath} (SAF)" else folder.dirPath,
                                 style = MaterialTheme.typography.labelSmall,
@@ -1272,9 +1872,36 @@ fun FolderSyncScreen() {
                         )
                     }
                 }
-                folder.preview?.let { p ->
+                if (folder.directionCode != "bidirectional") {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf(
+                            "keep" to tr(lang, "Не трогать", "Keep"),
+                            "archive" to tr(lang, "В архив", "Archive"),
+                            "delete" to tr(lang, "Удалять", "Delete")
+                        ).forEach { (code, label) ->
+                            FilterChip(
+                                selected = folder.legacyPolicy == code,
+                                onClick = { LierSyncState.addOrUpdateFolder(folder.copy(legacyPolicy = code)) },
+                                label = { Text(label) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = AccentTeal,
+                                    selectedLabelColor = BgBase
+                                )
+                            )
+                        }
+                    }
                     Text(
-                        "${tr(lang, "Сравнение", "Diff")}: ${tr(lang, "скачать", "download")} ${p.toDownload} | ${tr(lang, "отдать", "upload")} ${p.toUpload} | ${tr(lang, "конфликты", "conflicts")} ${p.conflicts}",
+                        folder.legacyPolicyDescription(lang),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TextMuted
+                    )
+                }
+                folder.preview?.let { p ->
+                    val legacyHint = if (p.legacyCount > 0) {
+                        " | ${tr(lang, "старые", "extra")} ${p.legacyCount}"
+                    } else ""
+                    Text(
+                        "${tr(lang, "Сравнение", "Diff")}: ${tr(lang, "скачать", "download")} ${p.toDownload} | ${tr(lang, "отдать", "upload")} ${p.toUpload} | ${tr(lang, "конфликты", "conflicts")} ${p.conflicts}$legacyHint",
                         style = MaterialTheme.typography.bodySmall,
                         color = TextMuted
                     )

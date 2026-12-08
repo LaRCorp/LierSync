@@ -2,8 +2,8 @@
 
 use crate::error::{LierError, Result};
 use crate::fs_guard::{
-    global_echo_guard, is_internal_sync_artifact, promote_part_file, set_file_mtime, temp_part_path,
-    tune_tcp_stream,
+    global_echo_guard, is_internal_sync_artifact, promote_part_file, set_file_mtime,
+    temp_part_path, tune_tcp_stream,
 };
 use chrono::{DateTime, NaiveDateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -512,21 +512,19 @@ async fn handle_ftp_client(
                     }
                 }
             }
-            "REST" => {
-                match arg.trim().parse::<u64>() {
-                    Ok(off) => {
-                        rest_offset = off;
-                        let _ = write_reply(
-                            &mut reader,
-                            &format!("350 Restarting at {off}. Send STORE or RETRIEVE"),
-                        )
-                        .await;
-                    }
-                    Err(_) => {
-                        let _ = write_reply(&mut reader, "501 Invalid REST offset").await;
-                    }
+            "REST" => match arg.trim().parse::<u64>() {
+                Ok(off) => {
+                    rest_offset = off;
+                    let _ = write_reply(
+                        &mut reader,
+                        &format!("350 Restarting at {off}. Send STORE or RETRIEVE"),
+                    )
+                    .await;
                 }
-            }
+                Err(_) => {
+                    let _ = write_reply(&mut reader, "501 Invalid REST offset").await;
+                }
+            },
             "MFMT" => {
                 if cfg.read_only {
                     let _ = write_reply(&mut reader, "550 Server is in read-only mode").await;
@@ -550,7 +548,9 @@ async fn handle_ftp_client(
                 global_echo_guard().record_write(&disk);
                 match set_file_mtime(&disk, dt.and_utc().timestamp()) {
                     Ok(()) => {
-                        let _ = write_reply(&mut reader, &format!("213 Modify={ts_digits}; {virt}")).await;
+                        let _ =
+                            write_reply(&mut reader, &format!("213 Modify={ts_digits}; {virt}"))
+                                .await;
                     }
                     Err(_) => {
                         let _ = write_reply(&mut reader, "550 Failed to update mtime").await;
@@ -851,9 +851,7 @@ async fn handle_ftp_client(
     if authed {
         emit_ftp(
             &events,
-            FtpServerEvent::ClientDisconnected {
-                peer: peer_label,
-            },
+            FtpServerEvent::ClientDisconnected { peer: peer_label },
         )
         .await;
     }

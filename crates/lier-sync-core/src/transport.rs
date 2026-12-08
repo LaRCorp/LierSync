@@ -4,7 +4,7 @@ use crate::clipboard::{
     ClipboardGuard, get_clipboard_image_png, get_clipboard_text, set_clipboard_image_png,
     set_clipboard_text,
 };
-use crate::config::{SyncDirection, TrustedPeer};
+use crate::config::{IncomingTransferPolicy, SyncDirection, TrustedPeer};
 use crate::discovery::{DiscoveryService, PeerInfo};
 use crate::error::{LierError, Result};
 use crate::folder_sync::{
@@ -30,7 +30,7 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
@@ -101,9 +101,35 @@ pub struct TransferProgress {
     pub rel_path: String,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct ServerOptions {
     pub confirm_incoming_files: Arc<AtomicBool>,
+    pub incoming_policy: Arc<AtomicU8>,
+}
+
+impl Default for ServerOptions {
+    fn default() -> Self {
+        Self {
+            confirm_incoming_files: Arc::new(AtomicBool::new(false)),
+            incoming_policy: Arc::new(AtomicU8::new(IncomingTransferPolicy::AutoAccept.as_u8())),
+        }
+    }
+}
+
+impl ServerOptions {
+    pub fn should_ask_incoming(&self, peer_paired: bool) -> bool {
+        let policy = IncomingTransferPolicy::from_u8(self.incoming_policy.load(Ordering::Relaxed));
+        if self.confirm_incoming_files.load(Ordering::Relaxed)
+            && policy == IncomingTransferPolicy::AutoAccept
+        {
+            return true;
+        }
+        match policy {
+            IncomingTransferPolicy::AskAlways => true,
+            IncomingTransferPolicy::TrustedOnly => !peer_paired,
+            IncomingTransferPolicy::AutoAccept => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -111,6 +137,8 @@ pub enum CoreEvent {
     IncomingTransferRequest {
         transfer_id: String,
         from_peer: String,
+        peer_trusted: bool,
+        medium: String,
         file_name: String,
         rel_path: Option<String>,
         file_size: u64,
@@ -321,6 +349,7 @@ async fn handle_connection(
     tune_tcp_stream(&stream);
     let mut peer_name = "Unknown".to_string();
     let mut peer_trusted = !security.whitelist_only();
+    let mut peer_paired = false;
     let mut cipher = SessionCipher::Plain;
     let mut active_transfers: HashMap<String, ActiveIncomingTransfer> = HashMap::new();
 
@@ -363,8 +392,9 @@ async fn handle_connection(
                 p2p_port,
             } => {
                 peer_name = device_name.clone();
+                peer_paired = security.is_trusted(&device_id, &fingerprint);
                 if security.whitelist_only() {
-                    peer_trusted = security.is_trusted(&device_id, &fingerprint);
+                    peer_trusted = peer_paired;
                 } else {
                     peer_trusted = true;
                 }
@@ -402,6 +432,7 @@ async fn handle_connection(
                     let paired =
                         security.add_or_update_trusted(&device_id, &device_name, &fingerprint);
                     peer_trusted = true;
+                    peer_paired = true;
                     peer_name = device_name;
                     let _ = events.send(CoreEvent::PeerPaired(paired)).await;
                     write_frame_with(
@@ -452,11 +483,13 @@ async fn handle_connection(
                     .await?;
                     continue;
                 }
-                if options.confirm_incoming_files.load(Ordering::Relaxed) {
+                if options.should_ask_incoming(peer_paired) {
                     let (tx, rx) = oneshot::channel();
                     let req = CoreEvent::IncomingTransferRequest {
                         transfer_id: transfer_id.clone(),
                         from_peer: peer_name.clone(),
+                        peer_trusted: peer_paired,
+                        medium: "P2P".to_string(),
                         file_name: file_name.clone(),
                         rel_path: rel_path.clone(),
                         file_size,
@@ -464,7 +497,7 @@ async fn handle_connection(
                     };
                     let allowed = if events.send(req).await.is_ok() {
                         matches!(
-                            tokio::time::timeout(std::time::Duration::from_secs(60), rx).await,
+                            tokio::time::timeout(std::time::Duration::from_secs(120), rx).await,
                             Ok(Ok(true))
                         )
                     } else {
@@ -1479,7 +1512,7 @@ where
                 accepted: false, ..
             }) => {
                 return Err(LierError::Protocol(
-                    "Peer rejected transfer (check pairing/whitelist)".into(),
+                    "Peer rejected transfer (declined by recipient or whitelist)".into(),
                 ));
             }
             Some(Frame::Error { message }) => return Err(LierError::Protocol(message)),
@@ -2098,7 +2131,11 @@ where
                     match read_frame_with(&mut stream, &mut cipher).await? {
                         Some(Frame::Ack { .. }) => report.deleted_right += 1,
                         Some(Frame::Error { message }) => return Err(LierError::Protocol(message)),
-                        _ => return Err(LierError::Protocol("Unexpected response to delete".into())),
+                        _ => {
+                            return Err(LierError::Protocol(
+                                "Unexpected response to delete".into(),
+                            ));
+                        }
                     }
                     on_item_done(&item.rel_path);
                 }
@@ -2123,7 +2160,11 @@ where
                             Some(Frame::Error { message }) => {
                                 return Err(LierError::Protocol(message));
                             }
-                            _ => return Err(LierError::Protocol("Unexpected response to move".into())),
+                            _ => {
+                                return Err(LierError::Protocol(
+                                    "Unexpected response to move".into(),
+                                ));
+                            }
                         }
                     }
                     if !moved {
@@ -2210,7 +2251,8 @@ where
                             }
                             SyncAction::CopyRightToLeft => {
                                 let local_path = safe_join(&ldir, &item.rel_path)?;
-                                let expected_remote = item.right.as_ref().map(|f| (f.size, f.mtime));
+                                let expected_remote =
+                                    item.right.as_ref().map(|f| (f.size, f.mtime));
                                 pull_folder_sync_file(
                                     &mut stream,
                                     &mut cipher,
@@ -2244,7 +2286,8 @@ where
                                     )
                                     .await?;
                                 }
-                                let expected_remote = item.right.as_ref().map(|f| (f.size, f.mtime));
+                                let expected_remote =
+                                    item.right.as_ref().map(|f| (f.size, f.mtime));
                                 pull_folder_sync_file(
                                     &mut stream,
                                     &mut cipher,
@@ -2813,6 +2856,7 @@ mod tests {
         let (ev_tx, mut ev_rx) = mpsc::channel(16);
         let opts = ServerOptions {
             confirm_incoming_files: Arc::new(AtomicBool::new(true)),
+            ..Default::default()
         };
         let addr = start_p2p_server_with_options(
             SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
@@ -2857,6 +2901,94 @@ mod tests {
         assert_eq!(accepted.unwrap(), 1);
         assert_eq!(fs::read(rx_dir.join("hello.txt")).unwrap(), b"confirm me");
         let _ = responder_task.await;
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn incoming_policy_trusted_only_prompts_unknown_and_auto_accepts_trusted() {
+        let base = std::env::temp_dir().join(format!("liersync_trusted_{}", Uuid::new_v4()));
+        let rx_dir = base.join("rx");
+        let src_dir = base.join("src");
+        fs::create_dir_all(&rx_dir).unwrap();
+        fs::create_dir_all(&src_dir).unwrap();
+        let src_file = src_dir.join("secret.txt");
+        fs::write(&src_file, b"trusted payload").unwrap();
+
+        let trusted_client = test_identity("TrustedPhone");
+        let mut unknown_client = test_identity("StrangerLaptop");
+        unknown_client.fingerprint = "fedcba9876543210".into();
+        let sec = SecurityManager::new(SecurityPolicy {
+            encrypt_transport: true,
+            whitelist_only: false,
+            pairing_pin: "123456".into(),
+            trusted_peers: vec![TrustedPeer {
+                device_id: trusted_client.device_id.clone(),
+                device_name: trusted_client.device_name.clone(),
+                fingerprint: trusted_client.fingerprint.clone(),
+                added_at: "2026-12-08".into(),
+            }],
+        });
+
+        let (ev_tx, mut ev_rx) = mpsc::channel(16);
+        let opts = ServerOptions {
+            confirm_incoming_files: Arc::new(AtomicBool::new(true)),
+            incoming_policy: Arc::new(AtomicU8::new(IncomingTransferPolicy::TrustedOnly.as_u8())),
+        };
+        let addr = start_p2p_server_with_options(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            test_identity("Server"),
+            rx_dir.clone(),
+            SharedFolderRegistry::new(),
+            ClipboardGuard::new(10),
+            DiscoveryService::new(),
+            sec,
+            opts,
+            ev_tx,
+        )
+        .await
+        .unwrap();
+
+        let prompt_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let prompt_count_bg = Arc::clone(&prompt_count);
+        let responder_task = tokio::spawn(async move {
+            while let Some(ev) = ev_rx.recv().await {
+                if let CoreEvent::IncomingTransferRequest {
+                    peer_trusted,
+                    responder,
+                    ..
+                } = ev
+                {
+                    assert!(!peer_trusted);
+                    prompt_count_bg.fetch_add(1, Ordering::Relaxed);
+                    if let Ok(mut guard) = responder.lock()
+                        && let Some(tx) = guard.take()
+                    {
+                        let _ = tx.send(false); // reject unknown sender
+                    }
+                    break;
+                }
+            }
+        });
+
+        // 1. Trusted peer is accepted without prompting
+        let ok_trusted = send_quick_batch(
+            addr,
+            &trusted_client,
+            &[src_file.clone()],
+            |_, _, _, _, _| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok_trusted, 1);
+        assert_eq!(prompt_count.load(Ordering::Relaxed), 0);
+
+        // 2. Unknown peer triggers IncomingTransferRequest and gets rejected
+        let res_unknown =
+            send_quick_batch(addr, &unknown_client, &[src_file], |_, _, _, _, _| {}).await;
+        assert!(res_unknown.is_err());
+        let _ = responder_task.await;
+        assert_eq!(prompt_count.load(Ordering::Relaxed), 1);
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -3027,7 +3159,13 @@ mod tests {
 
         let mut saw_transfer_activity = false;
         while let Ok(ev) = ev_rx.try_recv() {
-            if matches!(ev, CoreEvent::TransferActivity { completed: true, .. }) {
+            if matches!(
+                ev,
+                CoreEvent::TransferActivity {
+                    completed: true,
+                    ..
+                }
+            ) {
                 saw_transfer_activity = true;
             }
         }

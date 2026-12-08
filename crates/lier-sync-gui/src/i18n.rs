@@ -1,7 +1,8 @@
 // LierSync — Copyright (C) 2026 LaRevole (LaRCorp) — GPL-3.0-only
 
 use lier_sync_core::{
-    AppLanguage, AppTheme, ChannelPolicy, ConflictResolutionPolicy, SyncDirection,
+    AppLanguage, AppTheme, ChannelPolicy, ConflictResolutionPolicy, IncomingTransferPolicy,
+    LegacyFilePolicy, SyncDirection,
 };
 use std::fmt;
 
@@ -80,6 +81,40 @@ pub fn conflict_choices(lang: AppLanguage) -> [ConflictChoice; 3] {
         ConflictChoice(ConflictResolutionPolicy::KeepBothCopy, lang),
         ConflictChoice(ConflictResolutionPolicy::KeepLocal, lang),
         ConflictChoice(ConflictResolutionPolicy::KeepRemote, lang),
+    ]
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LegacyChoice(pub LegacyFilePolicy, pub AppLanguage);
+
+impl fmt::Display for LegacyChoice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0.label(self.1))
+    }
+}
+
+pub fn legacy_choices(lang: AppLanguage) -> [LegacyChoice; 3] {
+    [
+        LegacyChoice(LegacyFilePolicy::Keep, lang),
+        LegacyChoice(LegacyFilePolicy::Archive, lang),
+        LegacyChoice(LegacyFilePolicy::Delete, lang),
+    ]
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IncomingPolicyChoice(pub IncomingTransferPolicy, pub AppLanguage);
+
+impl fmt::Display for IncomingPolicyChoice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0.label(self.1))
+    }
+}
+
+pub fn incoming_policy_choices(lang: AppLanguage) -> [IncomingPolicyChoice; 3] {
+    [
+        IncomingPolicyChoice(IncomingTransferPolicy::AskAlways, lang),
+        IncomingPolicyChoice(IncomingTransferPolicy::TrustedOnly, lang),
+        IncomingPolicyChoice(IncomingTransferPolicy::AutoAccept, lang),
     ]
 }
 

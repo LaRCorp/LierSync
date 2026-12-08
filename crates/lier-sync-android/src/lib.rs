@@ -4,22 +4,27 @@ use jni::JNIEnv;
 use jni::objects::{JByteArray, JClass, JString};
 use jni::sys::{jboolean, jint, jstring};
 use lier_sync_core::{
-    ClipboardGuard, ComparisonItem, CoreEvent, DEFAULT_P2P_PORT, DeviceIdentity, DiscoveryService,
-    FtpServerConfig, FtpServerEvent, FtpServerHandle, FtpTargetConfig, RemoteClipboardPayload,
-    SecurityManager, SecurityPolicy, SharedFolderRegistry, SyncCheckpoint, SyncDirection,
-    SyncPreset, SyncResumeTarget, TransferControl, TrustedPeer, build_pairing_uri,
-    compare_folder_with_peer, compare_folders_ftp, compare_folders_local_smart,
-    compare_folders_remote, detect_local_ipv4s, execute_sync_resumable,
-    fetch_clipboard_payload_from_peer, generate_qr_png, global_echo_guard, pair_with_peer,
-    parse_pairing_uri, ping_peer, send_clipboard_image_png, send_clipboard_text, send_quick_batch,
-    start_ftp_server_with_events, start_p2p_server_secure, sync_folder_by_direction,
+    ClipboardGuard, ComparisonItem, ConflictResolutionPolicy, CoreEvent, DEFAULT_P2P_PORT,
+    DeviceIdentity, DiscoveryService, FtpServerConfig, FtpServerEvent, FtpServerHandle,
+    FtpTargetConfig, IncomingTransferPolicy, LegacyFilePolicy, RemoteClipboardPayload,
+    SecurityManager, SecurityPolicy, ServerOptions, SharedFolderRegistry, SyncCheckpoint,
+    SyncDirection, SyncEndpoint, SyncPreset, SyncResumeTarget, TransferControl, TrustedPeer,
+    build_pairing_uri, compare_folder_with_peer, compare_folders_ftp, compare_folders_local_smart,
+    compare_folders_remote, compare_shared_folder_endpoint, detect_local_ipv4s,
+    execute_sync_resumable, fetch_clipboard_payload_from_peer, generate_qr_png, global_echo_guard,
+    pair_with_peer, parse_pairing_uri, ping_peer, pull_quick_ftp_controlled,
+    pull_quick_local_controlled, send_clipboard_image_png, send_clipboard_text, send_quick_batch,
+    send_quick_ftp_controlled, send_quick_local_controlled, start_ftp_server_with_events,
+    start_p2p_server_with_options, sync_folder_by_direction, sync_shared_folder_endpoint,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use tokio::runtime::Runtime;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 #[derive(Debug, Clone, Default, Serialize)]
 struct LiveSyncProgressDto {
@@ -48,11 +53,23 @@ struct AndroidNodeState {
     ftp_server: Mutex<Option<FtpServerHandle>>,
     sync_control: Mutex<Option<TransferControl>>,
     sync_progress: Arc<Mutex<LiveSyncProgressDto>>,
+    confirm_incoming_files: Arc<AtomicBool>,
+    incoming_policy: Arc<AtomicU8>,
+    pending_incoming: Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "kind")]
 enum MobileEventDto {
+    IncomingTransferRequest {
+        transfer_id: String,
+        from_peer: String,
+        peer_trusted: bool,
+        medium: String,
+        file_name: String,
+        rel_path: Option<String>,
+        file_size: u64,
+    },
     IncomingFile {
         from_peer: String,
         file_name: String,
@@ -183,11 +200,19 @@ pub extern "system" fn Java_org_larevole_liersync_nativebridge_LierSyncNative_in
     let clipboard_guard = ClipboardGuard::new(60);
     let discovery = DiscoveryService::new();
     let security = SecurityManager::new(SecurityPolicy::default());
+    let confirm_incoming_files = Arc::new(AtomicBool::new(true));
+    let incoming_policy = Arc::new(AtomicU8::new(IncomingTransferPolicy::AskAlways.as_u8()));
+    let server_options = ServerOptions {
+        confirm_incoming_files: Arc::clone(&confirm_incoming_files),
+        incoming_policy: Arc::clone(&incoming_policy),
+    };
+    let pending_incoming: Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
     let (core_tx, mut core_rx) = mpsc::channel::<CoreEvent>(128);
 
     let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), DEFAULT_P2P_PORT);
     let bound_port = rt.block_on(async {
-        match start_p2p_server_secure(
+        match start_p2p_server_with_options(
             bind_addr,
             identity.clone(),
             rx_dir.clone(),
@@ -195,6 +220,7 @@ pub extern "system" fn Java_org_larevole_liersync_nativebridge_LierSyncNative_in
             clipboard_guard.clone(),
             discovery.clone(),
             security.clone(),
+            server_options.clone(),
             core_tx.clone(),
         )
         .await
@@ -202,7 +228,7 @@ pub extern "system" fn Java_org_larevole_liersync_nativebridge_LierSyncNative_in
             Ok(a) => a.port(),
             Err(_) => {
                 let fallback = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
-                start_p2p_server_secure(
+                start_p2p_server_with_options(
                     fallback,
                     identity.clone(),
                     rx_dir.clone(),
@@ -210,6 +236,7 @@ pub extern "system" fn Java_org_larevole_liersync_nativebridge_LierSyncNative_in
                     clipboard_guard.clone(),
                     discovery.clone(),
                     security.clone(),
+                    server_options,
                     core_tx,
                 )
                 .await
@@ -226,6 +253,7 @@ pub extern "system" fn Java_org_larevole_liersync_nativebridge_LierSyncNative_in
 
     let events = Arc::new(Mutex::new(Vec::new()));
     let events_sink = Arc::clone(&events);
+    let pending_sink = Arc::clone(&pending_incoming);
     let rx_dir_ev = rx_dir.clone();
     rt.spawn(async move {
         while let Some(ev) = core_rx.recv().await {
@@ -300,13 +328,31 @@ pub extern "system" fn Java_org_larevole_liersync_nativebridge_LierSyncNative_in
                     added_at: peer.added_at,
                 },
                 CoreEvent::Error(message) => MobileEventDto::Error { message },
-                CoreEvent::IncomingTransferRequest { responder, .. } => {
-                    if let Ok(mut guard) = responder.lock() {
-                        if let Some(tx) = guard.take() {
-                            let _ = tx.send(true);
-                        }
+                CoreEvent::IncomingTransferRequest {
+                    transfer_id,
+                    from_peer,
+                    peer_trusted,
+                    medium,
+                    file_name,
+                    rel_path,
+                    file_size,
+                    responder,
+                } => {
+                    if let Ok(mut guard) = responder.lock()
+                        && let Some(tx) = guard.take()
+                        && let Ok(mut map) = pending_sink.lock()
+                    {
+                        map.insert(transfer_id.clone(), tx);
                     }
-                    continue;
+                    MobileEventDto::IncomingTransferRequest {
+                        transfer_id,
+                        from_peer,
+                        peer_trusted,
+                        medium,
+                        file_name,
+                        rel_path,
+                        file_size,
+                    }
                 }
             };
             if let Ok(mut list) = events_sink.lock() {
@@ -342,6 +388,9 @@ pub extern "system" fn Java_org_larevole_liersync_nativebridge_LierSyncNative_in
         ftp_server: Mutex::new(None),
         sync_control: Mutex::new(None),
         sync_progress: Arc::new(Mutex::new(LiveSyncProgressDto::default())),
+        confirm_incoming_files,
+        incoming_policy,
+        pending_incoming,
     }));
 
     ret_jstr(&mut env, &serde_json::to_string(&info).unwrap_or_default())
@@ -781,6 +830,64 @@ struct SecurityConfigInput {
     whitelist_only: Option<bool>,
     pairing_pin: Option<String>,
     trusted_peers: Option<Vec<TrustedPeer>>,
+    incoming_policy: Option<String>,
+}
+
+fn parse_incoming_policy_str(raw: &str) -> IncomingTransferPolicy {
+    match raw.trim() {
+        "trusted_only" => IncomingTransferPolicy::TrustedOnly,
+        "auto_accept" => IncomingTransferPolicy::AutoAccept,
+        _ => IncomingTransferPolicy::AskAlways,
+    }
+}
+
+fn parse_conflict_policy_str(raw: &str) -> ConflictResolutionPolicy {
+    match raw.trim() {
+        "keep_local" => ConflictResolutionPolicy::KeepLocal,
+        "keep_remote" => ConflictResolutionPolicy::KeepRemote,
+        _ => ConflictResolutionPolicy::KeepBothCopy,
+    }
+}
+
+fn parse_legacy_policy_str(raw: &str) -> LegacyFilePolicy {
+    match raw.trim() {
+        "archive" => LegacyFilePolicy::Archive,
+        "delete" => LegacyFilePolicy::Delete,
+        _ => LegacyFilePolicy::Keep,
+    }
+}
+
+fn build_android_endpoint(
+    mode: &str,
+    target: &str,
+    ftp_raw: &str,
+) -> std::result::Result<SyncEndpoint, String> {
+    match mode.trim() {
+        "local" => {
+            let p = target.trim().to_string();
+            if p.is_empty() {
+                Err("Target local folder is empty".into())
+            } else {
+                Ok(SyncEndpoint::Local { path: p })
+            }
+        }
+        "ftp" => {
+            let cfg: FtpTargetConfig =
+                serde_json::from_str(ftp_raw).map_err(|e| format!("FTP config: {e}"))?;
+            Ok(SyncEndpoint::from_ftp_config(&cfg))
+        }
+        _ => {
+            let addr = target.trim().to_string();
+            if addr.parse::<SocketAddr>().is_err() {
+                Err(format!("Invalid peer address: '{addr}'"))
+            } else {
+                Ok(SyncEndpoint::Peer {
+                    addr,
+                    remote_folder: None,
+                })
+            }
+        }
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -805,6 +912,13 @@ pub extern "system" fn Java_org_larevole_liersync_nativebridge_LierSyncNative_se
         }
         if let Some(list) = cfg.trusted_peers {
             state.security.set_trusted_peers(list);
+        }
+        if let Some(pol_str) = cfg.incoming_policy {
+            let pol = parse_incoming_policy_str(&pol_str);
+            state.incoming_policy.store(pol.as_u8(), Ordering::Relaxed);
+            state
+                .confirm_incoming_files
+                .store(pol != IncomingTransferPolicy::AutoAccept, Ordering::Relaxed);
         }
     }
     let snap = state.security.snapshot();
@@ -1546,7 +1660,10 @@ pub extern "system" fn Java_org_larevole_liersync_nativebridge_LierSyncNative_re
     };
     let cp_path = SyncCheckpoint::default_path(&state.app_files_dir);
     let Some(cp) = SyncCheckpoint::load(&cp_path) else {
-        return ret_jstr(&mut env, "{\"ok\":false,\"error\":\"No saved sync session\"}");
+        return ret_jstr(
+            &mut env,
+            "{\"ok\":false,\"error\":\"No saved sync session\"}",
+        );
     };
     let target = match cp.mode.as_str() {
         "local" => SyncResumeTarget::Local {
@@ -1569,10 +1686,16 @@ pub extern "system" fn Java_org_larevole_liersync_nativebridge_LierSyncNative_re
                 remote_dir: String,
             }
             let Ok(req) = serde_json::from_str::<PeerReq>(&cp.right_target) else {
-                return ret_jstr(&mut env, "{\"ok\":false,\"error\":\"Invalid saved peer config\"}");
+                return ret_jstr(
+                    &mut env,
+                    "{\"ok\":false,\"error\":\"Invalid saved peer config\"}",
+                );
             };
             let Ok(addr) = req.addr.trim().parse::<SocketAddr>() else {
-                return ret_jstr(&mut env, "{\"ok\":false,\"error\":\"Invalid peer address\"}");
+                return ret_jstr(
+                    &mut env,
+                    "{\"ok\":false,\"error\":\"Invalid peer address\"}",
+                );
             };
             SyncResumeTarget::Remote {
                 addr,
@@ -1618,5 +1741,353 @@ pub extern "system" fn Java_org_larevole_liersync_nativebridge_LierSyncNative_is
         1
     } else {
         0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_larevole_liersync_nativebridge_LierSyncNative_respondIncomingTransfer(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    transfer_id: JString<'_>,
+    accepted: jboolean,
+) {
+    let tid = jstr(&mut env, &transfer_id);
+    if let Some(state) = NODE.get()
+        && let Ok(mut map) = state.pending_incoming.lock()
+        && let Some(tx) = map.remove(&tid)
+    {
+        let _ = tx.send(accepted != 0);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_larevole_liersync_nativebridge_LierSyncNative_sendQuickModeJson(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    mode: JString<'_>,
+    target: JString<'_>,
+    ftp_config_json: JString<'_>,
+    paths_json: JString<'_>,
+) -> jstring {
+    let mode_str = jstr(&mut env, &mode);
+    let target_str = jstr(&mut env, &target);
+    let ftp_raw = jstr(&mut env, &ftp_config_json);
+    let paths_raw = jstr(&mut env, &paths_json);
+    let paths: Vec<PathBuf> = serde_json::from_str::<Vec<String>>(&paths_raw)
+        .unwrap_or_default()
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+
+    let Some(state) = NODE.get() else {
+        return ret_jstr(
+            &mut env,
+            "{\"ok\":false,\"error\":\"Node not initialized\"}",
+        );
+    };
+
+    let ctrl = TransferControl::new();
+    let res = match mode_str.trim() {
+        "local" => {
+            let dir = PathBuf::from(target_str.trim());
+            state
+                .rt
+                .block_on(send_quick_local_controlled(dir, paths, &ctrl, |_| {}))
+        }
+        "ftp" => {
+            let cfg: FtpTargetConfig = match serde_json::from_str(&ftp_raw) {
+                Ok(c) => c,
+                Err(e) => {
+                    return ret_jstr(
+                        &mut env,
+                        &serde_json::json!({ "ok": false, "error": format!("FTP config: {e}") })
+                            .to_string(),
+                    );
+                }
+            };
+            state
+                .rt
+                .block_on(send_quick_ftp_controlled(&cfg, &paths, &ctrl, |_| {}))
+        }
+        _ => {
+            let Ok(addr) = target_str.trim().parse::<SocketAddr>() else {
+                return ret_jstr(
+                    &mut env,
+                    "{\"ok\":false,\"error\":\"Invalid target address\"}",
+                );
+            };
+            let id = state.identity.clone();
+            state
+                .rt
+                .block_on(send_quick_batch(addr, &id, &paths, |_, _, _, _, _| {}))
+        }
+    };
+
+    match res {
+        Ok(count) => ret_jstr(&mut env, &format!("{{\"ok\":true,\"sent_files\":{count}}}")),
+        Err(e) => ret_jstr(
+            &mut env,
+            &serde_json::json!({ "ok": false, "error": e.to_string() }).to_string(),
+        ),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_larevole_liersync_nativebridge_LierSyncNative_pullQuickModeJson(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    mode: JString<'_>,
+    target: JString<'_>,
+    ftp_config_json: JString<'_>,
+    receive_dir: JString<'_>,
+) -> jstring {
+    let mode_str = jstr(&mut env, &mode);
+    let target_str = jstr(&mut env, &target);
+    let ftp_raw = jstr(&mut env, &ftp_config_json);
+    let rx_raw = jstr(&mut env, &receive_dir);
+
+    let Some(state) = NODE.get() else {
+        return ret_jstr(
+            &mut env,
+            "{\"ok\":false,\"error\":\"Node not initialized\"}",
+        );
+    };
+    let rx_dir = if rx_raw.trim().is_empty() {
+        state.receive_dir.clone()
+    } else {
+        PathBuf::from(rx_raw.trim())
+    };
+    let ctrl = TransferControl::new();
+
+    let res = match mode_str.trim() {
+        "local" => {
+            let src = PathBuf::from(target_str.trim());
+            state
+                .rt
+                .block_on(pull_quick_local_controlled(src, rx_dir, &ctrl, |_| {}))
+        }
+        "ftp" => {
+            let cfg: FtpTargetConfig = match serde_json::from_str(&ftp_raw) {
+                Ok(c) => c,
+                Err(e) => {
+                    return ret_jstr(
+                        &mut env,
+                        &serde_json::json!({ "ok": false, "error": format!("FTP config: {e}") })
+                            .to_string(),
+                    );
+                }
+            };
+            state
+                .rt
+                .block_on(pull_quick_ftp_controlled(&cfg, &rx_dir, &ctrl, |_| {}))
+        }
+        _ => Err(lier_sync_core::LierError::Protocol(
+            "Pull mode is supported for FTP or Local folder".into(),
+        )),
+    };
+
+    match res {
+        Ok(files) => {
+            let list: Vec<_> = files
+                .into_iter()
+                .map(|(rel_path, saved_path, bytes)| {
+                    serde_json::json!({
+                        "rel_path": rel_path,
+                        "saved_path": saved_path.display().to_string(),
+                        "bytes": bytes,
+                    })
+                })
+                .collect();
+            ret_jstr(
+                &mut env,
+                &serde_json::json!({ "ok": true, "files": list }).to_string(),
+            )
+        }
+        Err(e) => ret_jstr(
+            &mut env,
+            &serde_json::json!({ "ok": false, "error": e.to_string() }).to_string(),
+        ),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_larevole_liersync_nativebridge_LierSyncNative_compareSharedFolderEndpointJson(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    mode: JString<'_>,
+    folder_id: JString<'_>,
+    dir_path: JString<'_>,
+    target: JString<'_>,
+    ftp_config_json: JString<'_>,
+    direction_code: JString<'_>,
+    conflict_policy: JString<'_>,
+    legacy_policy: JString<'_>,
+) -> jstring {
+    let mode_str = jstr(&mut env, &mode);
+    let fid = jstr(&mut env, &folder_id);
+    let dir = PathBuf::from(jstr(&mut env, &dir_path));
+    let target_str = jstr(&mut env, &target);
+    let ftp_raw = jstr(&mut env, &ftp_config_json);
+    let dir_mode = SyncDirection::from_code(&jstr(&mut env, &direction_code));
+    let conf_pol = parse_conflict_policy_str(&jstr(&mut env, &conflict_policy));
+    let leg_pol = parse_legacy_policy_str(&jstr(&mut env, &legacy_policy));
+
+    let Some(state) = NODE.get() else {
+        return ret_jstr(&mut env, "{\"error\":\"Node not initialized\"}");
+    };
+    let endpoint = match build_android_endpoint(&mode_str, &target_str, &ftp_raw) {
+        Ok(ep) => ep,
+        Err(e) => {
+            return ret_jstr(&mut env, &serde_json::json!({ "error": e }).to_string());
+        }
+    };
+    let id = state.identity.clone();
+    match state.rt.block_on(compare_shared_folder_endpoint(
+        &dir, &fid, &endpoint, &id, dir_mode, conf_pol, leg_pol,
+    )) {
+        Ok(res) => ret_jstr(
+            &mut env,
+            &serde_json::json!({
+                "to_download": res.preview.to_download,
+                "to_upload": res.preview.to_upload,
+                "conflicts": res.preview.conflicts,
+                "legacy_count": res.legacy_count,
+            })
+            .to_string(),
+        ),
+        Err(e) => ret_jstr(
+            &mut env,
+            &serde_json::json!({ "error": e.to_string() }).to_string(),
+        ),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_larevole_liersync_nativebridge_LierSyncNative_syncSharedFolderEndpointJson(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    mode: JString<'_>,
+    folder_id: JString<'_>,
+    dir_path: JString<'_>,
+    target: JString<'_>,
+    ftp_config_json: JString<'_>,
+    direction_code: JString<'_>,
+    conflict_policy: JString<'_>,
+    legacy_policy: JString<'_>,
+) -> jstring {
+    let mode_str = jstr(&mut env, &mode);
+    let fid = jstr(&mut env, &folder_id);
+    let dir = PathBuf::from(jstr(&mut env, &dir_path));
+    let target_str = jstr(&mut env, &target);
+    let ftp_raw = jstr(&mut env, &ftp_config_json);
+    let dir_mode = SyncDirection::from_code(&jstr(&mut env, &direction_code));
+    let conf_pol = parse_conflict_policy_str(&jstr(&mut env, &conflict_policy));
+    let leg_pol = parse_legacy_policy_str(&jstr(&mut env, &legacy_policy));
+
+    let Some(state) = NODE.get() else {
+        return ret_jstr(
+            &mut env,
+            "{\"ok\":false,\"error\":\"Node not initialized\"}",
+        );
+    };
+    let endpoint = match build_android_endpoint(&mode_str, &target_str, &ftp_raw) {
+        Ok(ep) => ep,
+        Err(e) => {
+            return ret_jstr(
+                &mut env,
+                &serde_json::json!({ "ok": false, "error": e }).to_string(),
+            );
+        }
+    };
+    let id = state.identity.clone();
+    let ctrl = TransferControl::new();
+    match state.rt.block_on(sync_shared_folder_endpoint(
+        &dir, &fid, &endpoint, &id, dir_mode, conf_pol, leg_pol, &ctrl,
+    )) {
+        Ok(rep) => ret_jstr(
+            &mut env,
+            &serde_json::json!({
+                "ok": true,
+                "chunks": rep.items_transferred + rep.archived_legacy + rep.deleted_legacy,
+                "items_transferred": rep.items_transferred,
+                "archived_legacy": rep.archived_legacy,
+                "deleted_legacy": rep.deleted_legacy,
+            })
+            .to_string(),
+        ),
+        Err(e) => ret_jstr(
+            &mut env,
+            &serde_json::json!({ "ok": false, "error": e.to_string() }).to_string(),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn android_policy_parsers_map_all_variants_safely() {
+        assert_eq!(
+            parse_incoming_policy_str("trusted_only"),
+            IncomingTransferPolicy::TrustedOnly
+        );
+        assert_eq!(
+            parse_incoming_policy_str("auto_accept"),
+            IncomingTransferPolicy::AutoAccept
+        );
+        assert_eq!(
+            parse_incoming_policy_str("unknown"),
+            IncomingTransferPolicy::AskAlways
+        );
+
+        assert_eq!(
+            parse_conflict_policy_str("keep_local"),
+            ConflictResolutionPolicy::KeepLocal
+        );
+        assert_eq!(
+            parse_conflict_policy_str("keep_remote"),
+            ConflictResolutionPolicy::KeepRemote
+        );
+        assert_eq!(
+            parse_conflict_policy_str("keep_both"),
+            ConflictResolutionPolicy::KeepBothCopy
+        );
+
+        assert_eq!(
+            parse_legacy_policy_str("archive"),
+            LegacyFilePolicy::Archive
+        );
+        assert_eq!(parse_legacy_policy_str("delete"), LegacyFilePolicy::Delete);
+        assert_eq!(parse_legacy_policy_str("keep"), LegacyFilePolicy::Keep);
+    }
+
+    #[test]
+    fn build_android_endpoint_handles_peer_local_ftp_and_errors() {
+        assert_eq!(
+            build_android_endpoint("peer", "192.168.43.1:47789", "{}").unwrap(),
+            SyncEndpoint::Peer {
+                addr: "192.168.43.1:47789".into(),
+                remote_folder: None,
+            }
+        );
+        assert!(build_android_endpoint("peer", "not-an-addr", "{}").is_err());
+
+        assert_eq!(
+            build_android_endpoint("local", "/storage/emulated/0/Music", "{}").unwrap(),
+            SyncEndpoint::Local {
+                path: "/storage/emulated/0/Music".into(),
+            }
+        );
+        assert!(build_android_endpoint("local", "   ", "{}").is_err());
+
+        let ftp_ep = build_android_endpoint(
+            "ftp",
+            "",
+            r#"{"host":"192.168.43.1","port":2121,"username":"u","password":"p","remote_dir":"/Sync"}"#,
+        )
+        .unwrap();
+        assert_eq!(ftp_ep.summary_label(), "ftp://192.168.43.1:2121/Sync");
+        assert!(build_android_endpoint("ftp", "", "{bad json").is_err());
     }
 }
